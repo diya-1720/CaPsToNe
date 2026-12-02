@@ -71,6 +71,7 @@ export default function App() {
   const [evaluation, setEvaluation] = useState(null);
   const [awenState, setAwenState] = useState(null);
   const [userBaseline, setUserBaseline] = useState(null);
+  const [backendStress, setBackendStress] = useState(null);
 
   // Keyboard shortcut listener: Ctrl+K / Cmd+K for Command Palette
   useEffect(() => {
@@ -91,12 +92,25 @@ export default function App() {
 
     async function loadLatest() {
       try {
-        const res = await apiService.getLatestReading();
+        const [res, stressRes, bslRes] = await Promise.all([
+          apiService.getLatestReading(),
+          apiService.getStressIndicator(),
+          apiService.fetchUserBaseline()
+        ]);
         if (isSubscribed) {
           if (res && res.bpm) {
             setLatestReading(res);
           } else {
             setLatestReading(null);
+          }
+          if (stressRes) {
+            setBackendStress(stressRes);
+          }
+          if (bslRes) {
+            setUserBaseline(bslRes);
+            if (baselineEngineRef.current) {
+              baselineEngineRef.current.setBaseline(bslRes);
+            }
           }
         }
       } catch (err) {
@@ -633,6 +647,7 @@ export default function App() {
               latestReading={latestReading}
               evaluation={evaluation}
               awenState={awenState}
+              backendStress={backendStress}
               baselineData={baselineEngineRef.current?.baseline}
               currentUser={currentUser}
               telemetryStream={telemetryStreamRef.current}
@@ -652,6 +667,7 @@ export default function App() {
               latestReading={latestReading}
               evaluation={evaluation}
               awenState={awenState}
+              backendStress={backendStress}
               onSelectActivity={handleSelectActivity}
               onSelectMood={handleSelectMood}
               onOpenTalk={handleOpenTalk}

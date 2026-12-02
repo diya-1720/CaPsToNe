@@ -163,6 +163,8 @@ class TelemetryPayload(BaseModel):
     heart_rate: Optional[float] = None
     spo2: Optional[float] = None
     temperature: Optional[float] = None
+    accel_magnitude: Optional[float] = 1.0
+    is_moving: Optional[bool] = False
     activity: Optional[str] = "Resting"
     mood: Optional[str] = "Normal"
     user_baseline: Optional[UserBaselinePayload] = None
@@ -239,44 +241,78 @@ def read_health():
         "timestamp": datetime.utcnow().isoformat()
     }
 
+def _discover_local_esp32_candidates(primary_target: str) -> List[str]:
+    candidates = [primary_target]
+    env_url = os.getenv("ESP32_BASE_URL", "").strip().rstrip("/")
+    if env_url and env_url not in candidates:
+        candidates.append(env_url)
+    try:
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.2)
+        s.connect(("8.8.8.8", 80))
+        local_ip = s.getsockname()[0]
+        s.close()
+        parts = local_ip.split(".")
+        if len(parts) == 4:
+            auto_254 = f"http://{parts[0]}.{parts[1]}.{parts[2]}.254"
+            if auto_254 not in candidates:
+                candidates.append(auto_254)
+    except Exception:
+        pass
+    if "http://10.140.154.254" not in candidates:
+        candidates.append("http://10.140.154.254")
+    return candidates
+
+
 @app.get("/api/esp32/telemetry")
 def proxy_esp32_telemetry(ip: Optional[str] = Query(None)):
     """
     Proxies telemetry from the local ESP32 Wi-Fi microcontroller.
-    Seamlessly bridges browser requests to the local hardware network without CORS or PNA issues.
+    Supports /api/telemetry, /data, and / JSON endpoints with automatic LAN .254 fallback.
     """
-    target = ip or os.getenv("ESP32_BASE_URL", "http://172.17.106.254")
+    target = ip or os.getenv("ESP32_BASE_URL", "http://10.140.154.254")
     if not target.startswith("http://") and not target.startswith("https://"):
         target = f"http://{target}"
     target = target.rstrip("/")
-    # Probe /api/telemetry first, fallback to / (root) for compatibility
-    endpoints = [f"{target}/api/telemetry", f"{target}/"]
+
+    candidate_hosts = _discover_local_esp32_candidates(target)
     last_err = None
 
-    for url in endpoints:
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "User-Agent": "AWEN-FastAPI-Bridge/1.0",
-                    "Accept": "application/json"
-                }
-            )
-            with urllib.request.urlopen(req, timeout=1.5) as response:
-                data = json.loads(response.read().decode())
-                if isinstance(data, dict):
-                    data["connected"] = True
-                    data["status"] = "streaming"
-                    data.setdefault("ip", target)
-                return data
-        except urllib.error.HTTPError as he:
-            last_err = str(he)
-            if he.code == 404:
-                continue
-            break
-        except Exception as e:
-            last_err = str(e)
-            break
+    for host_url in candidate_hosts:
+        endpoints = [f"{host_url}/api/telemetry", f"{host_url}/data", f"{host_url}/"]
+        for url in endpoints:
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "User-Agent": "AWEN-FastAPI-Bridge/1.0",
+                        "Accept": "application/json"
+                    }
+                )
+                with urllib.request.urlopen(req, timeout=1.2) as response:
+                    raw_body = response.read().decode(errors="ignore").strip()
+                    if not raw_body.startswith("{"):
+                        last_err = f"Non-JSON response from {url}"
+                        continue
+                    data = json.loads(raw_body)
+                    if isinstance(data, dict):
+                        if "accel_magnitude" not in data and data.get("motion") is not None:
+                            data["accel_magnitude"] = data["motion"]
+                        if "abnormal" not in data and data.get("alert") is not None:
+                            data["abnormal"] = data["alert"]
+                        data["connected"] = True
+                        data["status"] = "streaming"
+                        data.setdefault("ip", host_url)
+                    return data
+            except urllib.error.HTTPError as he:
+                last_err = str(he)
+                if he.code == 404:
+                    continue
+                break
+            except Exception as e:
+                last_err = str(e)
+                break
 
     return {
         "connected": False,
@@ -478,10 +514,16 @@ def fetch_esp32_telemetry_sync(target_url: str, timeout: float = 2.5) -> dict:
             )
             with urllib.request.urlopen(req, timeout=timeout) as response:
                 if response.status == 200:
-                    raw_data = response.read().decode("utf-8")
+                    raw_data = response.read().decode("utf-8", errors="ignore").strip()
+                    if not raw_data.startswith("{"):
+                        continue
                     data = json.loads(raw_data)
                     latency = round((time.time() - start_time) * 1000, 1)
                     if isinstance(data, dict):
+                        if "accel_magnitude" not in data and data.get("motion") is not None:
+                            data["accel_magnitude"] = data["motion"]
+                        if "abnormal" not in data and data.get("alert") is not None:
+                            data["abnormal"] = data["alert"]
                         data["connected"] = True
                         data["status"] = "streaming"
                         data["_resolved_endpoint"] = candidate_url
@@ -496,20 +538,6 @@ def fetch_esp32_telemetry_sync(target_url: str, timeout: float = 2.5) -> dict:
         "status": "unreachable",
         "detail": f"Could not reach ESP32 at {url}. (Last probe error: {last_err})"
     }
-
-
-@app.get("/api/esp32/telemetry")
-async def get_esp32_telemetry_proxy(
-    ip: Optional[str] = Query(None),
-    url: Optional[str] = Query(None)
-):
-    """
-    FastAPI backend proxy for ESP32 Wi-Fi telemetry.
-    Bypasses browser Private Network Access (PNA) and CORS restrictions by querying ESP32 natively.
-    """
-    target = url or ip or os.getenv("ESP32_BASE_URL") or "http://172.17.106.254"
-    result = await asyncio.to_thread(fetch_esp32_telemetry_sync, target, 2.5)
-    return result
 
 
 @app.post("/api/esp32/test-connection")
@@ -699,6 +727,12 @@ def post_sensor_reading(
         hardware_connected_at=payload.hardware_connected_at
     )
 
+    # 5. Learn personal IQR baseline & retrain IsolationForest when sufficient resting data exists
+    try:
+        database.recalculate_user_baseline_if_ready(user_id, engine)
+    except Exception as ml_err:
+        logger.warning(f"Auto baseline recalibration skipped: {ml_err}")
+
     return {
         "status": "success",
         "message": "Sensor reading recorded successfully.",
@@ -841,23 +875,66 @@ def register_device_endpoint(
 
 # ----------------- Baseline ML Analysis -----------------
 
+def _ensure_user_ml_trained(user_id: Optional[str]):
+    if user_id and user_id not in engine._user_models:
+        try:
+            rows = database.get_historical_readings(user_id, limit=500)
+            engine.fit_personal_model(user_id, rows)
+        except Exception:
+            pass
+
+
+def _is_recent_checkin(checkin: Optional[dict], max_hours: float = 12.0) -> bool:
+    if not checkin or not checkin.get("created_at"):
+        return False
+    try:
+        dt = datetime.fromisoformat(str(checkin["created_at"]).replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.replace(tzinfo=None)
+        return (datetime.utcnow() - dt).total_seconds() <= max_hours * 3600.0
+    except Exception:
+        return False
+
+
+@app.post("/api/ml/retrain")
+def retrain_personal_ml(current_user: dict = Depends(get_current_user)):
+    """
+    Explicitly recomputes IQR resting baseline and retrains the user's personal
+    StandardScaler + IsolationForest model on SQLite sensor readings.
+    """
+    user_id = current_user["id"]
+    rows = database.get_historical_readings(user_id, limit=500)
+    updated_baseline = database.recalculate_user_baseline_if_ready(user_id, engine)
+    fit_info = engine.fit_personal_model(user_id, rows)
+    return {
+        "status": "success",
+        "ml_model": fit_info,
+        "baseline": updated_baseline or database.get_user_baseline(user_id),
+        "total_rows_inspected": len(rows),
+    }
+
+
 @app.post("/api/analyze")
 def analyze_telemetry(
     payload: TelemetryPayload,
     authorization: Optional[str] = Header(None)
 ):
     """
-    Analyze telemetry point against personal baseline signature.
+    Analyze telemetry point against personal baseline signature & IsolationForest.
     Strictly non-diagnostic non-alarmist evaluation.
     """
     user = get_optional_current_user(authorization)
     is_authenticated = user is not None
+    user_id = user["id"] if user else None
+    obs_mode = bool(user.get("observation_mode")) if user else False
 
     user_baseline_dict = None
     if payload.user_baseline:
         user_baseline_dict = payload.user_baseline.model_dump()
     elif user:
         user_baseline_dict = database.get_user_baseline(user["id"])
+
+    _ensure_user_ml_trained(user_id)
 
     # If no heart rate reading is available (sensor disconnected / standby), return non-diagnostic waiting status
     if payload.heart_rate is None or payload.heart_rate <= 0:
@@ -881,13 +958,20 @@ def analyze_telemetry(
             "stress_indicator": None
         }
 
+    accel_mag = float(payload.accel_magnitude) if payload.accel_magnitude is not None else 1.0
+    motion_flag = bool(payload.is_moving) or (accel_mag > 1.20) or (accel_mag < 0.80)
+
     analysis = engine.analyze_readings(
         hr=payload.heart_rate,
-        spo2=payload.spo2 or 98.6,
-        temp=payload.temperature or 36.6,
+        spo2=payload.spo2,
+        temp=payload.temperature,
         activity=payload.activity or "Resting",
         mood=payload.mood or "Normal",
-        user_baseline=user_baseline_dict
+        user_baseline=user_baseline_dict,
+        accel_magnitude=accel_mag,
+        is_moving=motion_flag,
+        user_id=user_id,
+        observation_mode=obs_mode
     )
     analysis["device_id"] = payload.device_id or "AWEN_ESP32_01"
     analysis["timestamp"] = payload.timestamp or datetime.utcnow().isoformat()
@@ -902,13 +986,14 @@ def get_current_stress_indicator(current_user: dict = Depends(get_current_user))
     Calculates the real stress indicator for the authenticated patient based on:
     - Their latest stored sensor reading in SQLite
     - Their personal baseline in user_baselines
-    - Their latest subjective check-in in user_checkins
+    - Their per-user trained IsolationForest model
+    - Recent (<= 12h) subjective check-in context
     """
     user_id = current_user["id"]
     latest_reading = database.get_latest_reading(user_id)
     baseline = database.get_user_baseline(user_id)
     checkins = database.get_checkins(user_id, limit=1)
-    latest_checkin = checkins[0] if checkins else None
+    latest_checkin = checkins[0] if (checkins and _is_recent_checkin(checkins[0], 12.0)) else None
 
     if not latest_reading or latest_reading.get("bpm") is None:
         return {
@@ -921,15 +1006,21 @@ def get_current_stress_indicator(current_user: dict = Depends(get_current_user))
             "reading": None
         }
 
+    _ensure_user_ml_trained(user_id)
+    mag = latest_reading.get("accel_magnitude")
+    is_mov = bool(mag is not None and (float(mag) > 1.20 or float(mag) < 0.80))
+
     stress = engine.calculate_stress_indicator(
         hr=latest_reading.get("bpm"),
         temp=latest_reading.get("temperature"),
-        accel_magnitude=latest_reading.get("accel_magnitude"),
+        accel_magnitude=mag,
         activity=latest_reading.get("activity_state") or "Resting",
-        is_moving=False,
+        is_moving=is_mov,
         user_baseline=baseline,
         checkin_mood=latest_checkin.get("mood") if latest_checkin else None,
-        checkin_notes=latest_checkin.get("notes") if latest_checkin else None
+        checkin_notes=latest_checkin.get("notes") if latest_checkin else None,
+        user_id=user_id,
+        observation_mode=bool(current_user.get("observation_mode"))
     )
     stress["data_source"] = "sqlite"
     stress["reading_timestamp"] = latest_reading.get("created_at")
@@ -943,20 +1034,23 @@ def evaluate_stress_indicator(
 ):
     """
     Evaluates stress indicator for incoming reading payload.
-    Uses authenticated user baseline if available and not overridden in payload.
+    Uses authenticated user baseline and trained IsolationForest when available.
     """
     user = get_optional_current_user(authorization)
+    user_id = user["id"] if user else None
     user_baseline_dict = None
     if payload.user_baseline:
         user_baseline_dict = payload.user_baseline.model_dump()
     elif user:
         user_baseline_dict = database.get_user_baseline(user["id"])
 
+    _ensure_user_ml_trained(user_id)
+
     mood = payload.checkin_mood
     notes = payload.checkin_notes
     if not mood and user:
         chks = database.get_checkins(user["id"], limit=1)
-        if chks:
+        if chks and _is_recent_checkin(chks[0], 12.0):
             mood = chks[0].get("mood")
             notes = chks[0].get("notes")
 
@@ -968,19 +1062,72 @@ def evaluate_stress_indicator(
         is_moving=bool(payload.is_moving),
         user_baseline=user_baseline_dict,
         checkin_mood=mood,
-        checkin_notes=notes
+        checkin_notes=notes,
+        user_id=user_id,
+        observation_mode=bool(user.get("observation_mode")) if user else False
     )
     return res
 
 
 # ----------------- Supportive Companion Chat -----------------
 
+def _generate_local_grounded_reply(
+    user_msg: str,
+    user_name: str,
+    telemetry_data: Optional[dict],
+    baseline_data: Optional[dict],
+    stress_data: Optional[dict] = None,
+    observations: Optional[list] = None
+) -> str:
+    """Deterministic zero-hallucination wellness response grounded strictly in real telemetry & baseline."""
+    lower = (user_msg or "").lower()
+    rhr = (baseline_data or {}).get("restingHr") or (baseline_data or {}).get("resting_hr") or 64.0
+    hr_sd = (baseline_data or {}).get("hrStdDev") or (baseline_data or {}).get("hr_variance") or 4.8
+
+    hr = (telemetry_data or {}).get("heartRate") or (telemetry_data or {}).get("heart_rate") or (telemetry_data or {}).get("bpm")
+    spo2 = (telemetry_data or {}).get("spo2")
+    temp = (telemetry_data or {}).get("temperature") or (telemetry_data or {}).get("temp")
+    act = (telemetry_data or {}).get("activity") or (telemetry_data or {}).get("activity_state") or "Resting"
+
+    readings_bits = []
+    if hr is not None and float(hr) > 0:
+        readings_bits.append(f"heart rate is {round(float(hr), 1)} BPM (vs your {round(float(rhr), 1)} ± {round(float(hr_sd), 1)} BPM resting corridor)")
+    if spo2 is not None and float(spo2) > 0:
+        readings_bits.append(f"SpO₂ is {round(float(spo2), 1)}%")
+    if temp is not None and 20.0 <= float(temp) <= 45.0:
+        readings_bits.append(f"temperature reads {round(float(temp), 1)}°C")
+
+    if not readings_bits:
+        vitals_sentence = f"Hi {user_name}, live heart rate is currently unavailable until your ESP32 sensor has finger contact."
+    else:
+        vitals_sentence = f"Hi {user_name}, your latest readings show " + ", ".join(readings_bits) + f" while {act}."
+
+    stress_sentence = ""
+    if stress_data and stress_data.get("score") is not None:
+        stress_sentence = f" Your derived stress indicator is {stress_data['status']} ({stress_data['score']}/100) — {stress_data.get('explanation', '')}"
+
+    if any(k in lower for k in ["stress", "anxious", "tense", "panic", "overwhelmed", "exam"]):
+        advice = "Try a calm 2-minute pause with slow 4-second inhales and 6-second exhales, and sip a glass of water before checking again."
+    elif any(k in lower for k in ["walk", "stairs", "run", "gym", "exercise", "workout", "high"]):
+        advice = "Remember AWEN filters physical movement separately — elevated heart rate during activity settles smoothly within a couple minutes of quiet rest."
+    elif any(k in lower for k in ["sleep", "tired", "fatigue", "headache", "coffee", "caffeine"]):
+        advice = "Give yourself a brief screen break, hydrate well, and let your body rest in your Quiet Hours routine tonight."
+    else:
+        advice = "Everything is interpreted against Your Body Pattern rather than rigid medical cutoffs — feel free to ask about your readings or stress score."
+
+    obs_note = ""
+    if observations:
+        obs_note = f" Recent note: {observations[0].get('message', '')}"
+
+    return f"{vitals_sentence}{stress_sentence} {advice}{obs_note}".strip()
+
+
 @app.post("/api/chat")
 def awen_chat(
     payload: ChatRequest,
     current_user: Optional[dict] = Depends(get_optional_current_user)
 ):
-    """AWEN Supportive Companion Response Generator powered by Google Gemini with acute safety guardrails."""
+    """AWEN Supportive Companion Response Generator powered by Google Gemini with acute safety guardrails & grounded local fallback."""
     msg = payload.message.strip()
     lower_msg = msg.lower()
 
@@ -1039,24 +1186,13 @@ def awen_chat(
             "source": "safety_guardrail"
         }
 
-    # 3. Verify Gemini API Key & SDK Availability
-    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    if not api_key or not GENAI_AVAILABLE:
-        logger.warning("Gemini API key missing or google-genai library unavailable.")
-        return {
-            "reply": "AI service temporarily unavailable. Please verify backend API key configuration.",
-            "tone": "unavailable",
-            "status": "unavailable"
-        }
-
-    # 4. Context Extraction & Telemetry Grounding
+    # 3. Context Extraction & Telemetry Grounding
     user_name = "there"
     if current_user and current_user.get("name"):
         user_name = current_user["name"].split()[0]
     elif payload.context and isinstance(payload.context.get("user"), dict) and payload.context["user"].get("name"):
         user_name = payload.context["user"]["name"].split()[0]
 
-    # Resolve telemetry: prefer context telemetry, fallback to database latest reading
     telemetry_data = None
     if payload.context and isinstance(payload.context.get("telemetry"), dict):
         telemetry_data = payload.context["telemetry"]
@@ -1067,6 +1203,51 @@ def awen_chat(
                 telemetry_data = latest_res
         except Exception:
             pass
+
+    baseline_data = None
+    if payload.context and isinstance(payload.context.get("baseline"), dict):
+        baseline_data = payload.context["baseline"]
+    elif current_user:
+        try:
+            baseline_data = database.get_user_baseline(current_user["id"])
+        except Exception:
+            pass
+
+    obs_list = []
+    if current_user:
+        try:
+            obs_list = database.get_observations(current_user["id"], limit=3)
+        except Exception:
+            pass
+
+    stress_data = None
+    if telemetry_data:
+        hr_s = telemetry_data.get("heartRate") or telemetry_data.get("heart_rate") or telemetry_data.get("bpm")
+        if hr_s is not None and float(hr_s) > 0:
+            mag_s = telemetry_data.get("accelMagnitude") or telemetry_data.get("accel_magnitude") or 1.0
+            stress_data = engine.calculate_stress_indicator(
+                hr=float(hr_s),
+                temp=telemetry_data.get("temperature") or telemetry_data.get("temp"),
+                accel_magnitude=float(mag_s),
+                activity=telemetry_data.get("activity") or telemetry_data.get("activity_state") or "Resting",
+                user_baseline=baseline_data,
+                user_id=current_user["id"] if current_user else None
+            )
+
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if not api_key or not GENAI_AVAILABLE:
+        local_reply = _generate_local_grounded_reply(msg, user_name, telemetry_data, baseline_data, stress_data, obs_list)
+        if current_user:
+            try:
+                database.insert_conversation(current_user["id"], payload.message, local_reply, topic="wellness_local")
+            except Exception:
+                pass
+        return {
+            "reply": local_reply,
+            "tone": "supportive",
+            "source": "local_grounded",
+            "model": "awen-grounded-fallback"
+        }
 
     # Build grounded telemetry status
     telemetry_lines = []
@@ -1183,8 +1364,8 @@ CURRENT USER CONTEXT:
 
     contents.append(types.Content(role="user", parts=[types.Part.from_text(text=msg)]))
 
-    # 6. Call Google GenAI SDK (with resilient model candidates)
-    candidate_models = ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-flash-latest"]
+    # 6. Call Google GenAI SDK (with resilient model candidates & grounded local fallback)
+    candidate_models = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-flash-latest"]
     client = genai.Client(api_key=api_key)
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
@@ -1223,11 +1404,18 @@ CURRENT USER CONTEXT:
             last_error = e
             logger.warning(f"Gemini model {model_name} attempt failed: {e}. Trying fallback if available.")
 
-    logger.error(f"All Gemini models failed: {last_error}", exc_info=True)
+    logger.warning(f"All Gemini models failed ({last_error}); returning deterministic grounded fallback.")
+    local_reply = _generate_local_grounded_reply(msg, user_name, telemetry_data, baseline_data, stress_data, obs_list)
+    if current_user:
+        try:
+            database.insert_conversation(current_user["id"], payload.message, local_reply, topic="wellness_local")
+        except Exception:
+            pass
     return {
-        "reply": "AI service temporarily unavailable.",
-        "tone": "unavailable",
-        "status": "unavailable"
+        "reply": local_reply,
+        "tone": "supportive",
+        "source": "local_grounded",
+        "model": "awen-grounded-fallback"
     }
 
 

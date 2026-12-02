@@ -571,7 +571,7 @@ def insert_sensor_reading(
             activity_state = "Running"
         elif accel_magnitude > 1.4:
             activity_state = "Climbing Stairs"
-        elif accel_magnitude > 1.15:
+        elif accel_magnitude > 1.15 or accel_magnitude < 0.80:
             activity_state = "Walking"
         else:
             activity_state = "Resting"
@@ -596,45 +596,58 @@ def insert_sensor_reading(
         UPDATE devices SET last_seen = ? WHERE device_id = ?
     """, (now_iso, device_id))
 
-    # Automatically check baseline and log an observation if heart rate is elevated while resting
-    if heart_rate is not None and activity_state == "Resting":
+    def _has_recent_obs(obs_type: str, cooldown_minutes: int = 3) -> bool:
+        cursor.execute(
+            """
+            SELECT 1 FROM observations
+            WHERE user_id = ? AND type = ? AND created_at >= datetime('now', ?)
+            LIMIT 1
+            """,
+            (user_id, obs_type, f"-{cooldown_minutes} minutes")
+        )
+        return cursor.fetchone() is not None
+
+    is_still = (accel_magnitude is None) or (0.80 <= float(accel_magnitude) <= 1.20)
+
+    # Log resting HR observation with 3-min cooldown (only when stationary)
+    if heart_rate is not None and activity_state == "Resting" and is_still:
         cursor.execute("SELECT resting_hr, hr_variance FROM user_baselines WHERE user_id = ?", (user_id,))
         bsl = cursor.fetchone()
         if bsl and bsl["resting_hr"]:
             delta = heart_rate - bsl["resting_hr"]
-            tolerance = (bsl["hr_variance"] or 4.8) * 2.0
-            if delta > tolerance:
+            tolerance = max(12.0, (bsl["hr_variance"] or 4.8) * 2.5)
+            if delta > tolerance and not _has_recent_obs("elevated_hr", 3):
                 obs_id = f"obs_{uuid.uuid4().hex[:10]}"
                 cursor.execute("""
                     INSERT INTO observations (id, user_id, reading_id, severity, message, type, status, created_at)
                     VALUES (?, ?, ?, 'watchful', ?, 'elevated_hr', 'active', ?)
                 """, (
                     obs_id, user_id, reading_id,
-                    f"Resting heart rate ({heart_rate:.1f} BPM) is {delta:+.1f} BPM above your quiet baseline ({bsl['resting_hr']:.1f} BPM). Take a quiet break to recalibrate.",
+                    f"Resting pulse ({heart_rate:.1f} BPM) is {delta:+.1f} BPM above your quiet corridor ({bsl['resting_hr']:.1f} BPM). Take a brief calm break.",
                     now_iso
                 ))
 
-    # Automatically log observation if SpO2 is clinically low (< 92%)
-    if spo2 is not None and spo2 < 92.0:
+    # Log low SpO2 observation with 3-min cooldown
+    if spo2 is not None and spo2 < 92.0 and not _has_recent_obs("low_spo2", 3):
         obs_id = f"obs_{uuid.uuid4().hex[:10]}"
         cursor.execute("""
             INSERT INTO observations (id, user_id, reading_id, severity, message, type, status, created_at)
             VALUES (?, ?, ?, 'watchful', ?, 'low_spo2', 'active', ?)
         """, (
             obs_id, user_id, reading_id,
-            f"Observed SpO2 dip ({spo2:.1f}%) below standard arterial normal threshold (95.0%). Ensure sensor placement is snug.",
+            f"SpO2 dip ({spo2:.1f}%) observed below normal resting level. Ensure steady finger contact on the sensor.",
             now_iso
         ))
 
-    # Automatically log observation if skin temp is elevated (> 38.0°C)
-    if temperature is not None and temperature > 38.0:
+    # Log skin temp elevation only above 38.0°C (with 3-min cooldown)
+    if temperature is not None and 32.0 <= temperature <= 45.0 and temperature > 38.0 and not _has_recent_obs("elevated_temp", 3):
         obs_id = f"obs_{uuid.uuid4().hex[:10]}"
         cursor.execute("""
             INSERT INTO observations (id, user_id, reading_id, severity, message, type, status, created_at)
             VALUES (?, ?, ?, 'watchful', ?, 'elevated_temp', 'active', ?)
         """, (
             obs_id, user_id, reading_id,
-            f"Skin temperature reading ({temperature:.1f}°C) is elevated above normal resting equilibrium (36.6°C). Monitor for symptoms.",
+            f"Skin temperature ({temperature:.1f}°C) is above normal resting warmth (36.6°C). Rest and stay hydrated.",
             now_iso
         ))
 
@@ -720,9 +733,10 @@ def get_historical_readings(
         result.append(d)
     return result
 
-def get_weekly_history(user_id: str) -> list:
+def get_weekly_history(user_id: str, days: int = 7) -> list:
     conn = get_db_connection()
     cursor = conn.cursor()
+    lookback = max(1, min(90, int(days)))
     cursor.execute("""
         SELECT date(created_at) as day_date,
                AVG(heart_rate) as avg_hr,
@@ -730,10 +744,10 @@ def get_weekly_history(user_id: str) -> list:
                AVG(temperature) as avg_temp,
                COUNT(*) as sample_count
         FROM sensor_readings
-        WHERE user_id = ? AND created_at >= datetime('now', '-7 days') AND heart_rate IS NOT NULL
+        WHERE user_id = ? AND created_at >= datetime('now', ?) AND heart_rate IS NOT NULL
         GROUP BY date(created_at)
         ORDER BY day_date ASC
-    """, (user_id,))
+    """, (user_id, f"-{lookback} days"))
     rows = cursor.fetchall()
     conn.close()
 
@@ -747,6 +761,28 @@ def get_weekly_history(user_id: str) -> list:
         }
         for r in rows
     ]
+
+
+def recalculate_user_baseline_if_ready(user_id: str, ml_engine) -> Optional[dict]:
+    """
+    Learns personalized resting baseline from real SQLite readings using IQR filtering,
+    and updates user_baselines when at least 5 genuine resting samples exist.
+    """
+    rows = get_historical_readings(user_id, limit=500)
+    learned = ml_engine.compute_learned_baseline(rows)
+    if not learned:
+        return None
+    updated = upsert_user_baseline(
+        user_id=user_id,
+        resting_hr=learned["resting_hr"],
+        resting_spo2=learned["resting_spo2"],
+        resting_temp=learned["resting_temp"],
+        hr_variance=learned["hr_std_dev"],
+        confidence=learned["confidence"],
+        samples=learned["samples"]
+    )
+    ml_engine.fit_personal_model(user_id, rows)
+    return updated
 
 # ----------------- Baselines Management -----------------
 

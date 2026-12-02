@@ -2,7 +2,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import { AwenSpirit } from './AwenSpirit';
 import { AwenSpeechCloud } from './AwenSpeechCloud';
 import { evaluateAwenSpeech } from '../services/speechEngine';
-import { AWEN_STATES } from '../services/stateEngine';
+import { AWEN_STATES, STATE_COLOR_THEMES } from '../services/stateEngine';
+import { calculateStressIndicator } from '../services/stressEngine';
 import { apiService } from '../services/apiService';
 import { 
   Heart, 
@@ -28,13 +29,13 @@ import {
   Info
 } from 'lucide-react';
 import { formatISTTime, formatISTDateTime } from '../utils/timeFormat';
-import { STATE_COLOR_THEMES } from '../services/stateEngine';
 import { PrivacyModal } from './PrivacyModal';
 
 export const HomeScreen = ({
   telemetry,
   evaluation,
   awenState,
+  backendStress,
   onSelectActivity,
   onOpenTalk,
   onOpenReports,
@@ -148,6 +149,30 @@ export const HomeScreen = ({
   }, []);
 
   const restingHr = baselineData?.restingHr ? Number(baselineData.restingHr).toFixed(1) : '64.0';
+  const hrStdDevVal = baselineData?.hrStdDev ? Number(baselineData.hrStdDev).toFixed(1) : '4.8';
+
+  const activeStress = (isConnected && fingerDetected && liveHr != null)
+    ? (evaluation?.stressIndicator || calculateStressIndicator({
+        heartRate: liveHr,
+        temperature: liveTemp,
+        accelMagnitude: Number(accelMagnitude),
+        activity: liveActivity || 'Resting',
+        isMoving,
+        baseline: baselineData,
+        observationMode: Boolean(currentUser?.observation_mode)
+      }))
+    : (backendStress && backendStress.status !== 'STANDBY'
+        ? backendStress
+        : (historicalReading?.bpm || historicalReading?.heart_rate)
+          ? calculateStressIndicator({
+              heartRate: historicalReading.bpm ?? historicalReading.heart_rate,
+              temperature: historicalReading.temperature,
+              accelMagnitude: historicalReading.accel_magnitude ?? 1.0,
+              activity: historicalReading.activity_state || 'Resting',
+              baseline: baselineData,
+              observationMode: Boolean(currentUser?.observation_mode)
+            })
+          : { status: 'STANDBY', score: null, explanation: 'Awaiting sensor telemetry.' });
 
   const getTimeGreeting = () => {
     const h = new Date().getHours();
@@ -162,16 +187,16 @@ export const HomeScreen = ({
   const effectiveWellnessState = previewState || awenState?.wellnessState || AWEN_STATES.BALANCED;
   const effectiveTheme = STATE_COLOR_THEMES[effectiveWellnessState] || STATE_COLOR_THEMES[AWEN_STATES.BALANCED];
 
-  // Motion-aware contextual abnormality check:
-  // If moving, cardiac elevation is normal exertion (NO alarm).
-  // If stationary and heart rate is elevated (+14 BPM) or SpO2 drops, that is genuine resting anomaly.
+  // Motion-aware contextual abnormality check aligned with ML Engine (mu + 2.5*sigma, min +12 BPM):
   const baseNum = Number(restingHr) || 64.0;
+  const sdNum = Math.max(3.5, Number(hrStdDevVal) || 4.8);
+  const abnormalDeltaThreshold = Math.max(12.0, sdNum * 2.5);
   const activeActivities = ['Walking', 'Climbing Stairs', 'Gym', 'Running', 'Active', 'Exercise'];
-  const userIsMoving = Boolean(telemetry?.isMoving) || (Number(accelMagnitude) > 1.20) || activeActivities.includes(liveActivity);
+  const userIsMoving = Boolean(telemetry?.isMoving) || (Number(accelMagnitude) > 1.20) || (Number(accelMagnitude) < 0.80) || activeActivities.includes(liveActivity);
 
   const isAbnormalReading = Boolean(
     !userIsMoving && (
-      (liveHr != null && liveHr > baseNum + 14) ||
+      (liveHr != null && liveHr > baseNum + abnormalDeltaThreshold) ||
       (liveSpo2 != null && liveSpo2 > 0 && liveSpo2 < 91.0) ||
       (liveTemp != null && liveTemp > 37.8 && liveHr != null && liveHr > baseNum + 8)
     )
@@ -609,20 +634,27 @@ export const HomeScreen = ({
                 <Sparkles className="w-4 h-4 text-[var(--accent-green-dark)]" />
                 <span>Observation Rhythm</span>
               </span>
-              <span className="text-[10px] font-mono px-2 py-0.5 border border-[var(--border-strong)] bg-[var(--surface-secondary)] font-bold">
-                SQLITE PERSISTED
+              <span className={`text-[10px] font-mono px-2 py-0.5 border border-[var(--border-strong)] font-bold uppercase ${
+                activeStress.status === 'POSSIBLE STRESS' ? 'bg-rose-100 text-rose-900' :
+                activeStress.status === 'ELEVATED' ? 'bg-amber-100 text-amber-900' :
+                activeStress.status === 'LOW' ? 'bg-[var(--accent-green-bg)] text-[var(--accent-green-dark)]' :
+                'bg-[var(--surface-secondary)] text-[var(--text-secondary)]'
+              }`}>
+                {activeStress.score != null ? `${activeStress.status} · ${activeStress.score}/100` : 'STANDBY'}
               </span>
             </div>
             
             <p className="text-xs sm:text-sm font-medium text-[var(--text-secondary)] leading-relaxed">
-              {isConnected
-                ? "Your resting telemetry closely conforms with your calibrated resting quiet baseline. Physical movement episodes are contextually recognized."
-                : "Awaiting active sensor telemetry. Your personal learned baseline signature is safely saved in local SQLite storage."}
+              {isConnected && fingerDetected
+                ? (evaluation?.explainability?.summary || activeStress.explanation)
+                : activeStress.score != null
+                  ? `Latest stored reading pattern (${activeStress.status}, ${activeStress.score}/100): ${activeStress.explanation}`
+                  : "Awaiting active sensor telemetry. Your personal learned baseline signature is safely saved in local SQLite storage."}
             </p>
 
             <div className="p-3 border border-[var(--border-strong)] bg-[var(--surface-secondary)] text-[11px] font-mono font-bold flex items-center justify-between">
               <span>Resting Signature:</span>
-              <span className="text-[var(--accent-green-dark)]">{restingHr} BPM (±4.8)</span>
+              <span className="text-[var(--accent-green-dark)]">{restingHr} BPM (±{hrStdDevVal})</span>
             </div>
           </div>
 

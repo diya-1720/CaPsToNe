@@ -1,29 +1,29 @@
-import numpy as np
-import pandas as pd
-from sklearn.ensemble import IsolationForest
 import math
 from typing import Optional, Dict, Any, List
+import numpy as np
+from sklearn.ensemble import IsolationForest
+from sklearn.preprocessing import StandardScaler
+
 
 class PersonalizedPhysiologicalEngine:
     """
     AWEN Core Intelligence Engine.
-    Compares real-time telemetry against the user's personal physiological baseline
-    rather than generic medical thresholds. Adjusts for current physical context
-    (climbing stairs, exercise, caffeine, studying) to eliminate false positives.
+    Trains a personalized StandardScaler + IsolationForest anomaly detector per user
+    on genuine resting readings and combines it with statistical Z-score (μ ± 2σ),
+    3D IMU motion gating, and thermal probe validity filtering to eliminate false alarms.
     """
+
     def __init__(self):
-        # Default baseline signature (learned over 3-7 days)
         self.baseline = {
-            "resting_hr": 65.0,           # bpm
-            "resting_spo2": 98.5,         # %
-            "resting_temp": 36.6,         # °C
-            "hr_std_dev": 5.2,            # natural variance
-            "recovery_rate_bpm_per_min": 18.0, # bpm drop per min after exertion
-            "learning_progress_pct": 100,  # 100% baseline complete
-            "days_observed": 5
+            "resting_hr": 64.0,
+            "resting_spo2": 98.5,
+            "resting_temp": 36.6,
+            "hr_std_dev": 4.8,
+            "recovery_rate_bpm_per_min": 18.0,
+            "learning_progress_pct": 100,
+            "days_observed": 5,
         }
-        
-        # Activity adjustment coefficients (multipliers for expected physiological lift)
+
         self.activity_multipliers = {
             "Resting": {"hr_offset": 0, "temp_offset": 0.0},
             "Studying": {"hr_offset": 5, "temp_offset": 0.1},
@@ -33,157 +33,352 @@ class PersonalizedPhysiologicalEngine:
             "Climbing Stairs": {"hr_offset": 35, "temp_offset": 0.6},
             "Gym": {"hr_offset": 45, "temp_offset": 0.8},
             "Running": {"hr_offset": 55, "temp_offset": 1.0},
-            "Feeling Unwell": {"hr_offset": 12, "temp_offset": 0.8}
+            "Feeling Unwell": {"hr_offset": 12, "temp_offset": 0.8},
         }
-        
-        # Isolation Forest Anomaly Detection Model
-        self.model = IsolationForest(contamination=0.1, random_state=42)
-        self._is_trained = False
-        self._bootstrap_model()
 
-    def _bootstrap_model(self):
-        """Train isolation forest on synthetic baseline-normal distributions."""
-        np.random.seed(42)
-        # Generate 500 normal physiological data points around baseline
-        rhr = self.baseline["resting_hr"]
-        normal_hr = np.random.normal(rhr, 4.0, 400)
-        normal_spo2 = np.random.normal(98.5, 0.8, 400)
-        normal_temp = np.random.normal(36.6, 0.2, 400)
-        
-        X_train = np.column_stack((normal_hr, normal_spo2, normal_temp))
-        self.model.fit(X_train)
-        self._is_trained = True
+        # Per-user trained models: user_id -> {"model": IsolationForest, "scaler": StandardScaler, "samples": int}
+        self._user_models: Dict[str, Dict[str, Any]] = {}
+
+    @staticmethod
+    def _is_resting_row(r: dict) -> bool:
+        act = str(r.get("activity_state") or r.get("activity") or "Resting").strip()
+        if act in {"Walking", "Climbing Stairs", "Gym", "Running", "Active", "Exercise"}:
+            return False
+        mag = r.get("accel_magnitude")
+        if mag is not None:
+            try:
+                m = float(mag)
+                if m > 1.20 or m < 0.80:
+                    return False
+            except (TypeError, ValueError):
+                pass
+        return True
+
+    def compute_learned_baseline(self, rows: List[dict]) -> Optional[dict]:
+        """
+        Computes a robust personalized resting baseline using Tukey IQR outlier filtering
+        over genuine resting hardware readings.
+        """
+        if not rows:
+            return None
+
+        resting_hrs: List[float] = []
+        resting_spo2s: List[float] = []
+        resting_temps: List[float] = []
+
+        for r in rows:
+            if not self._is_resting_row(r):
+                continue
+            hr = r.get("heart_rate") if r.get("heart_rate") is not None else r.get("bpm")
+            if hr is not None:
+                try:
+                    hr_val = float(hr)
+                    if 35.0 <= hr_val <= 180.0:
+                        resting_hrs.append(hr_val)
+                except (TypeError, ValueError):
+                    pass
+
+            sp = r.get("spo2")
+            if sp is not None:
+                try:
+                    sp_val = float(sp)
+                    if 80.0 <= sp_val <= 100.0:
+                        resting_spo2s.append(sp_val)
+                except (TypeError, ValueError):
+                    pass
+
+            tp = r.get("temperature")
+            if tp is not None:
+                try:
+                    tp_val = float(tp)
+                    # Exclude room-temperature / unattached LM35 probe (< 32°C)
+                    if 32.0 <= tp_val <= 42.5:
+                        resting_temps.append(tp_val)
+                except (TypeError, ValueError):
+                    pass
+
+        if len(resting_hrs) < 5:
+            return None
+
+        arr_hr = np.array(resting_hrs, dtype=float)
+        if len(arr_hr) >= 8:
+            q1, q3 = np.percentile(arr_hr, [25, 75])
+            iqr = q3 - q1
+            filtered_hr = arr_hr[(arr_hr >= q1 - 1.5 * iqr) & (arr_hr <= q3 + 1.5 * iqr)]
+            if len(filtered_hr) >= 4:
+                arr_hr = filtered_hr
+
+        rhr = round(float(np.mean(arr_hr)), 1)
+        hr_sd = round(max(3.5, min(14.0, float(np.std(arr_hr)))), 1)
+
+        rspo2 = 98.5
+        if resting_spo2s:
+            rspo2 = round(float(np.median(np.array(resting_spo2s, dtype=float))), 1)
+
+        rtemp = 36.6
+        if resting_temps:
+            rtemp = round(float(np.median(np.array(resting_temps, dtype=float))), 1)
+
+        n_samples = len(resting_hrs)
+        if n_samples < 15:
+            confidence = "Learning"
+        elif n_samples < 50:
+            confidence = "Early baseline"
+        elif n_samples < 150:
+            confidence = "Developing baseline"
+        else:
+            confidence = "Stable baseline"
+
+        return {
+            "resting_hr": rhr,
+            "resting_spo2": rspo2,
+            "resting_temp": rtemp,
+            "hr_std_dev": hr_sd,
+            "confidence": confidence,
+            "samples": n_samples,
+        }
+
+    def fit_personal_model(self, user_id: str, rows: List[dict]) -> dict:
+        """
+        Trains a per-user IsolationForest on multivariate resting telemetry
+        [heart_rate, valid_temp, accel_magnitude]. Requires >= 15 calm resting rows.
+        """
+        if not user_id or not rows:
+            return {"trained": False, "reason": "No user telemetry available", "sample_count": 0}
+
+        features = []
+        for r in rows:
+            if not self._is_resting_row(r):
+                continue
+            hr = r.get("heart_rate") if r.get("heart_rate") is not None else r.get("bpm")
+            if hr is None:
+                continue
+            try:
+                hr_val = float(hr)
+                if not (35.0 <= hr_val <= 180.0):
+                    continue
+                tp = r.get("temperature")
+                tp_val = float(tp) if (tp is not None and 32.0 <= float(tp) <= 42.5) else self.baseline["resting_temp"]
+                mag = r.get("accel_magnitude")
+                mag_val = float(mag) if mag is not None else 1.0
+                features.append([hr_val, tp_val, mag_val])
+            except (TypeError, ValueError):
+                continue
+
+        if len(features) < 15:
+            return {
+                "trained": False,
+                "reason": f"Collecting resting data ({len(features)}/15 calm samples needed)",
+                "sample_count": len(features),
+            }
+
+        X = np.array(features, dtype=float)
+        scaler = StandardScaler()
+        X_scaled = scaler.fit_transform(X)
+
+        model = IsolationForest(
+            n_estimators=100,
+            contamination=0.08,
+            random_state=42,
+        )
+        model.fit(X_scaled)
+
+        self._user_models[user_id] = {
+            "model": model,
+            "scaler": scaler,
+            "samples": len(features),
+        }
+        return {
+            "trained": True,
+            "method": "StandardScaler + IsolationForest",
+            "sample_count": len(features),
+        }
+
+    def _score_with_isolation_forest(
+        self,
+        user_id: Optional[str],
+        hr: float,
+        temp: Optional[float],
+        accel_mag: float,
+        rtemp: float,
+    ) -> dict:
+        bundle = self._user_models.get(user_id) if user_id else None
+        if not bundle:
+            return {"trained": False, "anomaly_flag": False, "ml_intensity": 0.0, "sample_count": 0}
+
+        valid_temp = float(temp) if (temp is not None and 32.0 <= float(temp) <= 43.0) else rtemp
+        X = np.array([[float(hr), valid_temp, float(accel_mag)]], dtype=float)
+        X_scaled = bundle["scaler"].transform(X)
+        pred = int(bundle["model"].predict(X_scaled)[0])  # -1 anomaly, 1 normal
+        df_score = float(bundle["model"].decision_function(X_scaled)[0])
+        # Higher positive intensity when decision_function < 0 (outlier)
+        ml_intensity = max(0.0, min(1.0, (0.05 - df_score) * 3.5)) if pred == -1 else max(0.0, min(0.35, -df_score * 1.5))
+
+        return {
+            "trained": True,
+            "method": "StandardScaler + IsolationForest",
+            "sample_count": bundle["samples"],
+            "anomaly_flag": (pred == -1),
+            "decision_score": round(df_score, 3),
+            "ml_intensity": round(ml_intensity, 3),
+        }
 
     def analyze_readings(
         self,
         hr: float,
-        spo2: float,
-        temp: float,
+        spo2: Optional[float],
+        temp: Optional[float],
         activity: str = "Resting",
         mood: str = "Normal",
-        user_baseline: dict = None
-    ):
+        user_baseline: Optional[dict] = None,
+        accel_magnitude: Optional[float] = 1.0,
+        is_moving: bool = False,
+        user_id: Optional[str] = None,
+        observation_mode: bool = False,
+    ) -> dict:
         """
-        Analyze incoming telemetry relative to personal baseline and activity context.
-        Uses supplied user_baseline when available; falls back to default signature when missing.
+        Analyze live telemetry relative to personal baseline, 3D IMU motion context,
+        and per-user IsolationForest anomaly status.
         """
         user_b = user_baseline or {}
-        rhr = float(user_b.get("resting_hr")) if user_b.get("resting_hr") is not None else self.baseline["resting_hr"]
-        rspo2 = float(user_b.get("resting_spo2")) if user_b.get("resting_spo2") is not None else self.baseline["resting_spo2"]
-        rtemp = float(user_b.get("resting_temp")) if user_b.get("resting_temp") is not None else self.baseline["resting_temp"]
-        hr_sd = float(user_b.get("hr_std_dev")) if user_b.get("hr_std_dev") is not None else self.baseline["hr_std_dev"]
-        confidence_tier = str(user_b.get("confidence")) if user_b.get("confidence") else "Learning"
-        is_personalized = user_b.get("resting_hr") is not None
+        rhr = float(user_b.get("resting_hr") or user_b.get("restingHr") or self.baseline["resting_hr"])
+        rspo2 = float(user_b.get("resting_spo2") or user_b.get("restingSpo2") or self.baseline["resting_spo2"])
+        rtemp = float(user_b.get("resting_temp") or user_b.get("restingTemp") or self.baseline["resting_temp"])
+        hr_sd = max(3.5, float(user_b.get("hr_std_dev") or user_b.get("hrStdDev") or user_b.get("hr_variance") or self.baseline["hr_std_dev"]))
+        confidence_tier = str(user_b.get("confidence") or "Learning")
+        is_personalized = (user_b.get("resting_hr") is not None or user_b.get("restingHr") is not None)
+
+        accel_mag = float(accel_magnitude) if accel_magnitude is not None else 1.0
+        active_activities = {"Walking", "Climbing Stairs", "Gym", "Running", "Active", "Exercise"}
+        motion_detected = (accel_mag > 1.20) or (accel_mag < 0.80) or bool(is_moving) or (activity in active_activities)
 
         act_config = self.activity_multipliers.get(activity, {"hr_offset": 0, "temp_offset": 0.0})
-        
-        # Calculate context-adjusted expected metrics using active baseline
+        if motion_detected and act_config["hr_offset"] == 0:
+            act_config = {"hr_offset": 22, "temp_offset": 0.4}
+
         expected_hr = rhr + act_config["hr_offset"]
-        expected_temp = rtemp + act_config["temp_offset"]
-        
-        # Compute physiological deviations
-        hr_delta = hr - expected_hr
-        raw_resting_delta = hr - rhr
-        spo2_delta = rspo2 - spo2
-        temp_delta = temp - expected_temp
-        
-        # Calculate anomaly score (raw deviation score)
-        raw_anomaly = (max(0, hr_delta) / 12.0) + (max(0, spo2_delta) * 1.5) + (abs(temp_delta) * 1.2)
-        
-        # Determine Wellness Index category and confidence
-        if raw_anomaly < 1.2:
-            status = "Balanced" if raw_anomaly > 0.4 else "Excellent"
-            confidence = min(98, math.floor(92 + (1.2 - raw_anomaly) * 5))
+        hr_delta = float(hr) - expected_hr
+        raw_resting_delta = float(hr) - rhr
+
+        valid_spo2 = float(spo2) if (spo2 is not None and 50.0 <= float(spo2) <= 100.0) else rspo2
+        spo2_delta = rspo2 - valid_spo2
+
+        has_valid_skin_temp = (temp is not None and 32.0 <= float(temp) <= 43.0)
+        temp_delta = (float(temp) - (rtemp + act_config["temp_offset"])) if has_valid_skin_temp else 0.0
+
+        z_hr = hr_delta / hr_sd
+        raw_anomaly = (max(0.0, z_hr) * 0.85) + (max(0.0, spo2_delta) * 1.2) + (abs(temp_delta) * 0.9 if has_valid_skin_temp else 0.0)
+
+        if raw_anomaly < 1.3:
+            status = "Balanced" if raw_anomaly > 0.5 else "Excellent"
+            confidence = min(98, math.floor(92 + (1.3 - raw_anomaly) * 4))
             stress_level = "low"
-        elif raw_anomaly < 2.5:
+        elif raw_anomaly < 2.6:
             status = "Good"
-            confidence = min(95, math.floor(88 + (2.5 - raw_anomaly) * 4))
+            confidence = min(95, math.floor(87 + (2.6 - raw_anomaly) * 4))
             stress_level = "moderate"
         else:
             status = "Needs Attention"
-            confidence = min(94, math.floor(85 + (raw_anomaly) * 2))
+            confidence = min(94, math.floor(84 + min(10.0, raw_anomaly)))
             stress_level = "elevated"
 
-        # Check if high HR is explained by physical activity (false-positive prevention)
-        is_activity_explained = (activity in ["Walking", "Climbing Stairs", "Gym", "Running"]) and (hr_delta <= 15)
+        is_activity_explained = motion_detected and (hr_delta <= 18.0)
         if is_activity_explained:
             status = "Balanced"
             stress_level = "low"
-            reasoning = f"Elevated heart rate (+{round(raw_resting_delta)} bpm above resting) is fully consistent with your current activity ({activity}). Your recovery curve is optimal."
+            reasoning = (
+                f"Heart rate ({round(hr, 1)} BPM, {raw_resting_delta:+.1f} vs resting) matches physical movement "
+                f"({activity}, IMU {round(accel_mag, 2)}g). Exertion filter prevented false alarm."
+            )
+        elif status == "Needs Attention":
+            reasoning = (
+                f"Resting heart rate is +{round(hr_delta, 1)} BPM ({round(z_hr, 1)}σ) above your expected pattern "
+                f"for '{activity}' while movement is minimal ({round(accel_mag, 2)}g)."
+            )
+        elif status == "Good":
+            reasoning = f"Mild variance ({hr_delta:+.1f} BPM from expected {round(expected_hr, 1)} BPM). Body pattern adapting normally."
         else:
-            if status == "Needs Attention":
-                reasoning = f"Heart rate is {round(hr_delta, 1)} bpm above your expected baseline for '{activity}'. Activity level is low, indicating non-exertional physiological stress."
-            elif status == "Good":
-                reasoning = f"Minor physiological variance (+{round(hr_delta, 1)} bpm from expected baseline). Your body is adapting smoothly."
-            else:
-                reasoning = f"Physiological signals closely align with your personal baseline ({round(rhr, 1)} bpm resting RHR)."
+            reasoning = f"Signals closely align with your personal quiet corridor ({round(rhr, 1)} ± {round(hr_sd, 1)} BPM)."
+
+        stress_indicator = self.calculate_stress_indicator(
+            hr=hr,
+            temp=temp,
+            accel_magnitude=accel_mag,
+            activity=activity,
+            is_moving=motion_detected,
+            user_baseline=user_b,
+            checkin_mood=mood,
+            user_id=user_id,
+            observation_mode=observation_mode,
+        )
 
         return {
             "wellness_index": status,
             "confidence_score": confidence,
             "stress_level": stress_level,
             "readings": {
-                "heart_rate": hr,
-                "spo2": spo2,
-                "temperature": temp,
+                "heart_rate": round(float(hr), 1),
+                "spo2": round(valid_spo2, 1),
+                "temperature": round(float(temp), 1) if temp is not None else None,
                 "activity": activity,
-                "mood": mood
+                "mood": mood,
             },
             "baseline_comparison": {
                 "resting_hr": round(rhr, 1),
                 "expected_hr_for_activity": round(expected_hr, 1),
                 "hr_delta": round(hr_delta, 1),
                 "raw_resting_delta": round(raw_resting_delta, 1),
+                "z_score": round(z_hr, 2),
                 "is_activity_explained": is_activity_explained,
                 "is_personalized": is_personalized,
-                "confidence_tier": confidence_tier
+                "confidence_tier": confidence_tier,
             },
             "explainability": {
                 "summary": reasoning,
                 "factors": [
                     {
                         "key": "baseline_delta",
-                        "title": "Baseline Difference",
-                        "label": "Baseline Difference",
-                        "value": f"{'+' if hr_delta >= 0 else ''}{round(hr_delta, 1)} bpm from expected",
-                        "status": "normal" if abs(hr_delta) < 8 else "elevated",
-                        "explanation": f"Your heart rate ({round(hr)} bpm) is {round(abs(hr_delta), 1)} bpm {'above' if hr_delta >= 0 else 'below'} your expected baseline for {activity}."
+                        "title": "Your Body Pattern Offset",
+                        "label": "Your Body Pattern Offset",
+                        "value": f"{hr_delta:+.1f} BPM ({z_hr:+.1f}σ)",
+                        "status": "normal" if abs(z_hr) < 1.65 else "elevated",
+                        "explanation": f"Current pulse ({round(hr, 1)} BPM) vs personal corridor ({round(rhr, 1)} ± {round(hr_sd, 1)} BPM).",
                     },
                     {
                         "key": "activity_context",
-                        "title": "Activity Context",
-                        "label": "Activity Context",
-                        "value": activity,
+                        "title": "3D IMU Motion Gate",
+                        "label": "3D IMU Motion Gate",
+                        "value": f"{activity} · {round(accel_mag, 2)}g",
                         "status": "active" if is_activity_explained else "normal",
-                        "explanation": f"Elevated heart rate is expected during physical movement ({activity}). Activity exertion filter active." if is_activity_explained else f"Current activity level is {activity}. Reading captured during low physical movement."
+                        "explanation": (
+                            f"Physical movement ({round(accel_mag, 2)}g) explains pulse elevation."
+                            if is_activity_explained
+                            else "Low movement state detected; resting comparison applied."
+                        ),
                     },
                     {
                         "key": "spo2_stability",
-                        "title": "SpO2 Oxygen Stability",
-                        "label": "SpO2 Oxygen Stability",
-                        "value": f"{spo2}% ({'Optimal' if spo2 >= 95 else 'Mild Variance'})",
-                        "status": "normal" if spo2 >= 95 else "warning",
-                        "explanation": f"Oxygen saturation ({spo2}%) aligns with your {'personalized' if is_personalized else 'default'} baseline."
+                        "title": "Oxygen Stability",
+                        "label": "Oxygen Stability",
+                        "value": f"{round(valid_spo2, 1)}% ({'Optimal' if valid_spo2 >= 95 else 'Mild Variance'})",
+                        "status": "normal" if valid_spo2 >= 95 else "warning",
+                        "explanation": f"SpO₂ stability relative to your {'personalized' if is_personalized else 'starting'} baseline.",
                     },
                     {
                         "key": "model_confidence",
-                        "title": "Analysis Confidence",
-                        "label": "Analysis Confidence",
-                        "value": f"{confidence}% profile match",
+                        "title": "ML & Baseline Confidence",
+                        "label": "ML & Baseline Confidence",
+                        "value": f"{confidence}% · {confidence_tier}",
                         "status": "high",
-                        "explanation": f"Analysis confidence matched against your learned resting baseline profile ({confidence_tier})."
-                    }
-                ]
+                        "explanation": (
+                            f"Evaluated using per-user IsolationForest ({stress_indicator.get('ml_model', {}).get('sample_count', 0)} samples) & μ ± 2σ."
+                            if stress_indicator.get("ml_model", {}).get("trained")
+                            else f"Personal statistical Z-score model ({confidence_tier})."
+                        ),
+                    },
+                ],
             },
-            "stress_indicator": self.calculate_stress_indicator(
-                hr=hr,
-                temp=temp,
-                accel_magnitude=None,
-                activity=activity,
-                is_moving=is_activity_explained,
-                user_baseline=user_b,
-                checkin_mood=mood
-            )
+            "stress_indicator": stress_indicator,
         }
 
     def calculate_stress_indicator(
@@ -195,123 +390,163 @@ class PersonalizedPhysiologicalEngine:
         is_moving: bool = False,
         user_baseline: Optional[dict] = None,
         checkin_mood: Optional[str] = None,
-        checkin_notes: Optional[str] = None
+        checkin_notes: Optional[str] = None,
+        user_id: Optional[str] = None,
+        observation_mode: bool = False,
     ) -> dict:
         """
-        Calculates a real derived Stress Indicator (0-100) by comparing current
-        physiological readings against the user's personal baseline with MPU motion filtering.
-        
-        States:
-        - LOW (0-39): Readings close to baseline or elevation explained by physical activity.
-        - ELEVATED (40-69): Physiological readings deviate from baseline during low activity.
-        - POSSIBLE STRESS (70-100): Multiple indicators deviate during low physical movement.
+        Computes unified Stress Indicator (0–100) using:
+        1) 3D IMU motion gating (|a| > 1.20g or |a| < 0.80g)
+        2) Personal Z-score (hr_delta / max(3.5, hr_std_dev))
+        3) Thermal skin-contact validity gate (temp >= 32.0°C)
+        4) Per-user IsolationForest multivariate anomaly blend
         """
         if hr is None or hr <= 0:
             return {
                 "status": "STANDBY",
                 "score": None,
-                "explanation": "No active heart rate reading available. Connect your sensor or record telemetry to calculate stress indicator.",
+                "explanation": "No active heart rate reading available. Connect your sensor or record telemetry to evaluate stress pattern.",
                 "contributing_signals": [],
                 "is_exertion_filtered": False,
-                "metrics": {
-                    "heart_rate": None,
-                    "temperature": temp,
-                    "accel_magnitude": accel_magnitude,
-                    "activity": activity,
-                    "is_moving": is_moving
-                }
+                "ml_model": {"trained": False, "sample_count": 0},
+                "baseline_comparison": None,
             }
 
         user_b = user_baseline or {}
-        rhr = float(user_b.get("resting_hr")) if user_b.get("resting_hr") is not None else self.baseline["resting_hr"]
-        rtemp = float(user_b.get("resting_temp")) if user_b.get("resting_temp") is not None else self.baseline["resting_temp"]
-        hr_sd = float(user_b.get("hr_std_dev") or user_b.get("hr_variance") or self.baseline["hr_std_dev"])
+        rhr = float(user_b.get("resting_hr") or user_b.get("restingHr") or self.baseline["resting_hr"])
+        rtemp = float(user_b.get("resting_temp") or user_b.get("restingTemp") or self.baseline["resting_temp"])
+        hr_sd = max(3.5, float(user_b.get("hr_std_dev") or user_b.get("hrStdDev") or user_b.get("hr_variance") or self.baseline["hr_std_dev"]))
 
         accel_mag = float(accel_magnitude) if accel_magnitude is not None else 1.0
-        hr_delta = hr - rhr
+        hr_val = float(hr)
+        hr_delta = hr_val - rhr
+        z_score = hr_delta / hr_sd
 
-        # 1. Motion & Physical Activity Filter
-        # MPU accelerometer motion (>1.20g or active movement or exertional activity state)
-        active_activities = ["Walking", "Climbing Stairs", "Gym", "Running", "Active"]
-        is_active = (accel_mag > 1.20) or is_moving or (activity in active_activities)
+        active_activities = {"Walking", "Climbing Stairs", "Gym", "Running", "Active", "Exercise"}
+        is_active = (accel_mag > 1.20) or (accel_mag < 0.80) or bool(is_moving) or (activity in active_activities)
         is_exertion_explained = is_active and (hr_delta > 0)
 
-        contributing_signals = []
-        base_score = 18.0
+        ml_info = self._score_with_isolation_forest(user_id, hr_val, temp, accel_mag, rtemp)
+        contributing_signals: List[str] = []
+        base_score = 16.0
         score = base_score
 
         if is_exertion_explained:
-            # Physical activity explains cardiac lift - reduce/avoid stress flag
-            contributing_signals.append(f"Elevated heart rate (+{round(hr_delta, 1)} BPM) explained by physical activity ({activity})")
-            contributing_signals.append(f"Physical exertion filter active (MPU motion: {round(accel_mag, 2)}g)")
-            score = min(35.0, base_score + max(0.0, hr_delta) * 0.12)
+            contributing_signals.append(f"Heart rate elevation ({hr_delta:+.1f} BPM) explained by movement ({activity})")
+            contributing_signals.append(f"3D IMU exertion gate active ({round(accel_mag, 2)}g)")
+            score = min(34.0, base_score + max(0.0, hr_delta) * 0.10)
             state = "LOW"
-            explanation = "Cardiovascular response is fully consistent with your current physical activity."
+            explanation = "Elevated heart rate aligns cleanly with physical movement rather than resting strain."
         else:
-            # Inactive / Resting state: compare against personal baseline
-            if hr_delta <= 3.0:
-                contributing_signals.append(f"Resting heart rate aligns with personal baseline ({round(rhr, 1)} BPM)")
-                score += max(-4.0, hr_delta * 1.5)
-            elif hr_delta <= 8.0:
-                contributing_signals.append(f"Elevated resting heart rate (+{round(hr_delta, 1)} BPM above baseline)")
-                contributing_signals.append("No significant physical activity")
-                score += 22.0 + (hr_delta - 3.0) * 3.4
-            elif hr_delta <= 16.0:
-                contributing_signals.append(f"Elevated resting heart rate (+{round(hr_delta, 1)} BPM above baseline)")
-                contributing_signals.append("No significant physical activity")
-                score += 39.0 + (hr_delta - 8.0) * 2.6
+            # Personal Z-score resting cardiac response
+            if z_score <= 0.75:
+                contributing_signals.append(f"Resting pulse within personal corridor ({round(rhr, 1)} ± {round(hr_sd, 1)} BPM)")
+                score += max(-4.0, z_score * 5.0)
+            elif z_score <= 1.65:
+                contributing_signals.append(f"Mild resting elevation (+{round(hr_delta, 1)} BPM, +{round(z_score, 1)}σ) with low motion")
+                score += 18.0 + (z_score - 0.75) * 14.0
+            elif z_score <= 2.60:
+                contributing_signals.append(f"Elevated resting pulse (+{round(hr_delta, 1)} BPM, +{round(z_score, 1)}σ) while still")
+                score += 31.0 + (z_score - 1.65) * 19.0
             else:
-                contributing_signals.append(f"Significantly elevated resting heart rate (+{round(hr_delta, 1)} BPM above baseline)")
-                contributing_signals.append("No significant physical activity")
-                score += 59.0 + min(20.0, (hr_delta - 16.0) * 1.2)
+                contributing_signals.append(f"High resting outlier (+{round(hr_delta, 1)} BPM, +{round(z_score, 1)}σ) while still")
+                score += 46.0 + min(22.0, (z_score - 2.60) * 10.0)
 
-            # 2. Skin Temperature Deviation (Supporting Signal)
-            if temp is not None and 30.0 <= temp <= 43.0:
-                temp_delta = temp - rtemp
-                if abs(temp_delta) >= 0.5:
-                    temp_pts = min(15.0, abs(temp_delta) * 7.5)
-                    score += temp_pts
-                    sign = "+" if temp_delta > 0 else ""
-                    contributing_signals.append(f"Temperature deviation ({sign}{round(temp_delta, 1)}°C from baseline)")
+            # Thermal supporting signal ONLY when probe has true skin contact (>= 32.0°C)
+            if temp is not None:
+                tp = float(temp)
+                if 32.0 <= tp <= 43.0:
+                    temp_delta = tp - rtemp
+                    if abs(temp_delta) >= 0.5:
+                        score += min(15.0, abs(temp_delta) * 8.0)
+                        contributing_signals.append(f"Skin temperature shift ({temp_delta:+.1f}°C vs baseline)")
+                elif tp < 32.0:
+                    contributing_signals.append(f"Cool ambient LM35 reading ({tp:.1f}°C < 32°C) excluded from thermal strain")
 
-            # 3. Subjective Check-in Context (Supporting Context - only applied if physiology shows deviation)
-            if hr_delta > 3.0:
-                if checkin_mood and checkin_mood.strip().lower() in ["difficult", "poor", "stressed", "anxious", "unwell"]:
+            # Multivariate Isolation Forest contribution (only boosts if heart rate also above normal)
+            if ml_info["trained"] and ml_info["anomaly_flag"] and hr_delta > 3.0:
+                ml_pts = round(ml_info["ml_intensity"] * 12.0, 1)
+                score += ml_pts
+                contributing_signals.append(
+                    f"Personal IsolationForest detected multivariate deviation ({ml_info['sample_count']} calm baseline rows)"
+                )
+
+            # Recent check-in context (strictly secondary supporting signal)
+            if z_score > 0.75:
+                if checkin_mood and checkin_mood.strip().lower() in {"difficult", "poor", "stressed", "anxious", "unwell"}:
                     score += 8.0
-                    contributing_signals.append("Subjective check-in reports physical fatigue / stress")
+                    contributing_signals.append("Recent check-in notes elevated fatigue/strain")
                 if checkin_notes:
                     lower_notes = checkin_notes.lower()
                     if any(w in lower_notes for w in ["poor sleep", "insomnia", "tired", "headache", "overworked", "stressed", "fatigue"]):
                         score += 6.0
-                        contributing_signals.append("Check-in notes indicate sleep disruption or stress")
+                        contributing_signals.append("Recent reflection mentions sleep loss or fatigue")
 
-            final_score = int(round(min(100.0, max(0.0, score))))
+            if observation_mode:
+                score = min(score, 62.0)
+                contributing_signals.append("Observation Mode active: dampened until 3–7 day baseline matures")
 
-            if final_score >= 70:
+            preview_score = int(round(min(100.0, max(0.0, score))))
+            if preview_score >= 70:
                 state = "POSSIBLE STRESS"
-                explanation = "Multiple physiological readings are above the established baseline during low activity."
-            elif final_score >= 40:
+                explanation = "Multiple resting signals sit well above your learned baseline while movement is minimal."
+            elif preview_score >= 40:
                 state = "ELEVATED"
-                explanation = "Heart rate is above your baseline while activity is low."
+                explanation = "Resting heart rate is moderately above your normal pattern during low physical movement."
             else:
                 state = "LOW"
-                explanation = "Current readings are close to your personal baseline."
+                explanation = "Current readings sit comfortably inside your personal resting baseline."
 
         final_score = int(round(min(100.0, max(0.0, score))))
-
         return {
             "status": state,
             "score": final_score,
             "explanation": explanation,
             "contributing_signals": contributing_signals,
             "is_exertion_filtered": is_exertion_explained,
+            "ml_model": ml_info,
             "baseline_comparison": {
                 "resting_hr": round(rhr, 1),
-                "current_hr": round(hr, 1),
+                "current_hr": round(hr_val, 1),
                 "hr_delta": round(hr_delta, 1),
+                "z_score": round(z_score, 2),
                 "resting_temp": round(rtemp, 1),
-                "current_temp": round(temp, 1) if temp is not None else None,
-                "accel_magnitude": round(accel_mag, 2)
-            }
+                "current_temp": round(float(temp), 1) if temp is not None else None,
+                "accel_magnitude": round(accel_mag, 2),
+            },
         }
 
+
+def test_stress_algorithm_logic():
+    """Verifies real Z-score, ambient temp gate, motion gate, and IsolationForest integration."""
+    eng = PersonalizedPhysiologicalEngine()
+    base = {"resting_hr": 64.0, "resting_temp": 36.6, "hr_std_dev": 4.8}
+
+    s1 = eng.calculate_stress_indicator(hr=66.0, temp=36.5, accel_magnitude=1.0, user_baseline=base)
+    assert s1["status"] == "LOW" and s1["score"] < 30, f"Expected calm LOW, got {s1}"
+
+    s2 = eng.calculate_stress_indicator(hr=78.0, temp=31.0, accel_magnitude=0.99, user_baseline=base)
+    assert s2["status"] == "ELEVATED" and s2["score"] < 70, f"Expected cool probe exclusion & ELEVATED, got {s2}"
+
+    s3 = eng.calculate_stress_indicator(hr=96.0, temp=37.4, accel_magnitude=1.0, user_baseline=base, checkin_mood="Stressed")
+    assert s3["status"] == "POSSIBLE STRESS" and s3["score"] >= 70, f"Expected POSSIBLE STRESS, got {s3}"
+
+    s4 = eng.calculate_stress_indicator(hr=104.0, temp=36.8, accel_magnitude=1.45, activity="Walking", user_baseline=base)
+    assert s4["status"] == "LOW" and s4["is_exertion_filtered"] is True, f"Expected walking exertion LOW, got {s4}"
+
+    # Verify real per-user IsolationForest training & scoring
+    calm_rows = [
+        {"heart_rate": 63.0 + (i % 5) - 2, "temperature": 36.6, "accel_magnitude": 1.0, "activity_state": "Resting"}
+        for i in range(20)
+    ]
+    fit_res = eng.fit_personal_model("test_u1", calm_rows)
+    assert fit_res["trained"] is True and fit_res["sample_count"] == 20, f"Expected trained IF, got {fit_res}"
+    s5 = eng.calculate_stress_indicator(hr=96.0, temp=37.4, accel_magnitude=1.0, user_baseline=base, user_id="test_u1")
+    assert s5["ml_model"]["trained"] is True and s5["status"] == "POSSIBLE STRESS", f"Expected trained IF outlier, got {s5}"
+    return {
+        "normal": s1["score"],
+        "warm_probe_excluded": s2["score"],
+        "multi_signal_rest": s3["score"],
+        "walking_gated": s4["score"],
+        "if_outlier": s5["score"],
+    }

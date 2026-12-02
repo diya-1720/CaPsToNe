@@ -10,14 +10,14 @@ import { formatISTDateTime, formatISTTime } from '../utils/timeFormat';
 const getInitialEsp32Url = () => {
   if (typeof window !== 'undefined' && window.localStorage) {
     const saved = localStorage.getItem('awen_esp32_url');
-    if (saved && saved.trim() && !saved.includes('10.153.') && !saved.includes('10.208.') && !saved.includes('172.20.168.254') && !saved.includes('10.201.146.254')) {
+    if (saved && saved.trim() && !saved.includes('10.153.') && !saved.includes('10.208.') && !saved.includes('172.20.168.254') && !saved.includes('10.201.146.254') && !saved.includes('172.17.106.254')) {
       return saved.trim().replace(/\/+$/, '');
     }
   }
   if (typeof import.meta !== 'undefined' && import.meta.env?.VITE_ESP32_BASE_URL) {
     return import.meta.env.VITE_ESP32_BASE_URL.trim().replace(/\/+$/, '');
   }
-  return "http://172.17.106.254";
+  return "http://10.140.154.254";
 };
 
 export const ESP32_BASE_URL = getInitialEsp32Url();
@@ -183,51 +183,58 @@ export class TelemetryStream {
     }
 
     try {
-      this.pollAbortController = new AbortController();
-      const timeoutId = setTimeout(() => {
-        if (this.pollAbortController) {
-          this.pollAbortController.abort();
-        }
-      }, 2500);
-
-      const endpoint = `${this.esp32BaseUrl}/api/telemetry`;
-      let response;
-      try {
-        response = await fetch(endpoint, {
-          method: "GET",
-          signal: this.pollAbortController.signal,
-          headers: {
-            "Accept": "application/json"
-          }
-        });
-      } catch (directErr) {
-        // Fallback to FastAPI backend proxy if direct fetch is blocked by browser CORS / PNA
-        const host = (typeof window !== 'undefined' && window.location.hostname) ? window.location.hostname : '127.0.0.1';
-        let proxyUrl = `http://${host}:8000/api/esp32/telemetry?ip=${encodeURIComponent(this.esp32BaseUrl)}`;
+      const fetchWithTimeout = async (url, timeoutMs = 2200) => {
+        const controller = new AbortController();
+        this.pollAbortController = controller;
+        const tid = setTimeout(() => {
+          try { controller.abort(); } catch {}
+        }, timeoutMs);
         try {
-          response = await fetch(proxyUrl, {
+          return await fetch(url, {
             method: "GET",
-            signal: this.pollAbortController.signal,
-            headers: {
-              "Accept": "application/json"
-            }
+            signal: controller.signal,
+            headers: { "Accept": "application/json" }
           });
-        } catch (proxyErr) {
-          proxyUrl = `http://127.0.0.1:8000/api/esp32/telemetry?ip=${encodeURIComponent(this.esp32BaseUrl)}`;
-          response = await fetch(proxyUrl, {
-            method: "GET",
-            signal: this.pollAbortController.signal,
-            headers: {
-              "Accept": "application/json"
-            }
-          });
+        } finally {
+          clearTimeout(tid);
+        }
+      };
+
+      const host = (typeof window !== 'undefined' && window.location.hostname) ? window.location.hostname : '127.0.0.1';
+      const proxyUrls = [
+        `http://${host}:8000/api/esp32/telemetry?ip=${encodeURIComponent(this.esp32BaseUrl)}`,
+        ...(host !== '127.0.0.1' ? [`http://127.0.0.1:8000/api/esp32/telemetry?ip=${encodeURIComponent(this.esp32BaseUrl)}`] : [])
+      ];
+
+      let response = null;
+      for (const pUrl of proxyUrls) {
+        try {
+          const res = await fetchWithTimeout(pUrl, 2500);
+          if (res && res.ok) {
+            response = res;
+            break;
+          }
+        } catch {
+          // Try next proxy host or direct fallback
         }
       }
 
-      clearTimeout(timeoutId);
+      if (!response && this.isRunning) {
+        for (const path of ['/api/telemetry', '/data']) {
+          try {
+            const res = await fetchWithTimeout(`${this.esp32BaseUrl}${path}`, 1500);
+            if (res && res.ok) {
+              response = res;
+              break;
+            }
+          } catch {
+            // Try next direct endpoint
+          }
+        }
+      }
 
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status} from ESP32`);
+      if (!response || !response.ok) {
+        throw new Error(`HTTP ${response?.status || 'ERR'} from ESP32`);
       }
 
       const rawData = await response.json();
@@ -239,6 +246,9 @@ export class TelemetryStream {
           }
         }
         return;
+      }
+      if (rawData.ip && typeof rawData.ip === 'string' && rawData.ip.startsWith('http') && rawData.ip !== this.esp32BaseUrl) {
+        this.setEsp32Url(rawData.ip);
       }
       this.consecutiveFailures = 0;
       this.lastPacketTime = Date.now();
@@ -338,6 +348,8 @@ export class TelemetryStream {
     let accelMag = 1.0;
     if (data.accel_magnitude !== undefined && data.accel_magnitude !== null && !isNaN(Number(data.accel_magnitude))) {
       accelMag = Math.round(Number(data.accel_magnitude) * 100) / 100;
+    } else if (data.motion !== undefined && data.motion !== null && !isNaN(Number(data.motion))) {
+      accelMag = Math.round(Number(data.motion) * 100) / 100;
     } else if (data.accel_g !== undefined && data.accel_g !== null && !isNaN(Number(data.accel_g))) {
       accelMag = Math.round(Number(data.accel_g) * 100) / 100;
     } else {
@@ -356,6 +368,8 @@ export class TelemetryStream {
     let abnormal = false;
     if (data.abnormal !== undefined && data.abnormal !== null) {
       abnormal = Boolean(data.abnormal);
+    } else if (data.alert !== undefined && data.alert !== null) {
+      abnormal = Boolean(data.alert);
     }
 
     // 9. Normalize BPM (Strictly null if null or no finger contact)

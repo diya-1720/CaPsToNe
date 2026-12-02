@@ -499,13 +499,20 @@ export class ApiService {
   async analyzeTelemetry(telemetryData, fallbackBaselineEngine, userBaselineData = null) {
     const activeBaseline = userBaselineData || fallbackBaselineEngine?.baseline || null;
 
+    const accelMag = telemetryData.accelMagnitude != null
+      ? Number(telemetryData.accelMagnitude)
+      : (telemetryData.accel_magnitude != null ? Number(telemetryData.accel_magnitude) : 1.0);
+    const derivedMoving = Boolean(telemetryData.isMoving) || accelMag > 1.20 || accelMag < 0.80;
+
     const payload = {
       device_id: telemetryData.device_id || (telemetryData.isHardware ? 'AWEN_ESP32_01' : 'disconnected'),
       timestamp: telemetryData.timestamp || new Date().toISOString(),
       heart_rate: telemetryData.heartRate ?? telemetryData.heart_rate ?? null,
       spo2: telemetryData.spo2 ?? null,
       temperature: telemetryData.temperature ?? null,
-      activity: telemetryData.activity || 'Resting',
+      accel_magnitude: accelMag,
+      is_moving: derivedMoving,
+      activity: telemetryData.activity || (derivedMoving ? 'Walking' : 'Resting'),
       mood: telemetryData.mood || 'Normal',
       user_baseline: activeBaseline ? {
         resting_hr: Number(activeBaseline.restingHr),
@@ -564,7 +571,24 @@ export class ApiService {
           explainability: {
             summary: data.explainability?.summary || 'Physiological signals align with baseline.',
             factors: data.explainability?.factors || []
-          }
+          },
+          stressIndicator: data.stress_indicator ? {
+            status: data.stress_indicator.status,
+            score: data.stress_indicator.score,
+            explanation: data.stress_indicator.explanation,
+            contributingSignals: data.stress_indicator.contributing_signals || [],
+            isExertionFiltered: Boolean(data.stress_indicator.is_exertion_filtered),
+            mlModel: data.stress_indicator.ml_model || null,
+            baselineComparison: data.stress_indicator.baseline_comparison ? {
+              restingHr: data.stress_indicator.baseline_comparison.resting_hr,
+              currentHr: data.stress_indicator.baseline_comparison.current_hr,
+              hrDelta: data.stress_indicator.baseline_comparison.hr_delta,
+              zScore: data.stress_indicator.baseline_comparison.z_score,
+              restingTemp: data.stress_indicator.baseline_comparison.resting_temp,
+              currentTemp: data.stress_indicator.baseline_comparison.current_temp,
+              accelMagnitude: data.stress_indicator.baseline_comparison.accel_magnitude
+            } : null
+          } : null
         };
       }
     } catch (e) {}
@@ -633,6 +657,24 @@ export class ApiService {
       }
     } catch (e) {
       console.warn("Could not evaluate stress on backend:", e.message);
+    }
+    return null;
+  }
+
+  /**
+   * Explicitly triggers backend IQR baseline recomputation + IsolationForest retraining
+   */
+  async retrainMlModel() {
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/ml/retrain`, {
+        method: 'POST',
+        headers: this.getHeaders()
+      });
+      if (res.ok) {
+        return await res.json();
+      }
+    } catch (e) {
+      console.warn("Could not retrain ML model:", e.message);
     }
     return null;
   }

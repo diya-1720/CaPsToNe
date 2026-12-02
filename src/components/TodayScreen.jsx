@@ -26,6 +26,7 @@ export const TodayScreen = ({
   latestReading,
   evaluation,
   awenState,
+  backendStress,
   onSelectActivity,
   currentUser,
   baselineData,
@@ -154,19 +155,45 @@ export const TodayScreen = ({
       events.sort((a, b) => b.timestamp - a.timestamp);
       setTimelineEvents(events);
 
+      // Compute real recovery velocity from exertion -> resting transitions (no hardcoded 1.8 min)
+      let computedRecoveryMin = null;
+      if (Array.isArray(readings) && readings.length >= 2) {
+        const sortedAsc = [...readings].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+        const recoveryDurations = [];
+        let exertionTime = null;
+        for (const r of sortedAsc) {
+          const act = r.activity_state || 'Resting';
+          const isEx = act !== 'Resting' && act !== 'Studying' && act !== 'Working';
+          const rHr = r.heart_rate ?? r.bpm;
+          if (isEx) {
+            exertionTime = new Date(r.created_at).getTime();
+          } else if (exertionTime && rHr != null && rHr <= baseNum + corridor) {
+            const mins = (new Date(r.created_at).getTime() - exertionTime) / 60000;
+            if (mins > 0 && mins <= 30) {
+              recoveryDurations.push(mins);
+            }
+            exertionTime = null;
+          }
+        }
+        if (recoveryDurations.length > 0) {
+          const avgMins = recoveryDurations.reduce((s, v) => s + v, 0) / recoveryDurations.length;
+          computedRecoveryMin = Math.round(avgMins * 10) / 10;
+        }
+      }
+
       // Compute statistics based strictly on real recorded data
       if (restingCount > 0) {
         const conformityPct = Math.round((insideCorridorCount / restingCount) * 100);
         setStats({
           conformity: conformityPct,
-          recoveryMin: exertionCount > 0 ? 1.8 : null,
+          recoveryMin: computedRecoveryMin,
           exertionCount,
           restHours: Math.round((restingCount * 0.25) * 10) / 10
         });
       } else {
         setStats({
           conformity: null,
-          recoveryMin: null,
+          recoveryMin: computedRecoveryMin,
           exertionCount,
           restHours: 0
         });
@@ -221,7 +248,7 @@ export const TodayScreen = ({
   };
 
   // Derive Current Telemetry Input for Real Stress Indicator
-  const isLiveStream = Boolean(isConnected && telemetry?.heartRate != null);
+  const isLiveStream = Boolean(isConnected && telemetry?.fingerDetected && telemetry?.heartRate != null);
   
   const activeReading = isLiveStream ? {
     heartRate: telemetry.heartRate,
@@ -235,21 +262,50 @@ export const TodayScreen = ({
     temperature: latestReading?.temperature ?? latestDbReading?.temperature,
     accelMagnitude: latestReading?.accel_magnitude ?? latestDbReading?.accel_magnitude ?? 1.0,
     activity: latestReading?.activity_state ?? latestDbReading?.activity_state ?? 'Resting',
-    isMoving: false,
+    isMoving: Boolean((latestReading?.accel_magnitude ?? latestDbReading?.accel_magnitude ?? 1.0) > 1.20 || (latestReading?.accel_magnitude ?? latestDbReading?.accel_magnitude ?? 1.0) < 0.80),
     source: 'SQLite Telemetry'
   } : null;
 
-  const activeCheckinObj = latestCheckin || (selectedFeeling ? { mood: selectedFeeling, notes } : null);
+  // Only include check-in context if logged within last 12 hours
+  const isRecentCheckin = latestCheckin?.created_at
+    ? ((Date.now() - new Date(latestCheckin.created_at).getTime()) / 3600000) <= 12
+    : false;
+  const activeCheckinObj = isRecentCheckin ? latestCheckin : null;
 
-  const stressData = calculateStressIndicator({
+  const clientStress = calculateStressIndicator({
     heartRate: activeReading?.heartRate,
     temperature: activeReading?.temperature,
     accelMagnitude: activeReading?.accelMagnitude,
     activity: activeReading?.activity,
     isMoving: activeReading?.isMoving,
     baseline: baselineData,
-    checkin: activeCheckinObj
+    checkin: activeCheckinObj,
+    observationMode: Boolean(currentUser?.observation_mode)
   });
+
+  // Prefer backend IsolationForest + Z-score stress evaluation when available
+  const rawStressSource = (isLiveStream && evaluation?.stressIndicator)
+    ? evaluation.stressIndicator
+    : (!isLiveStream && backendStress && backendStress.status !== 'STANDBY')
+      ? backendStress
+      : null;
+
+  const stressData = rawStressSource ? {
+    status: rawStressSource.status,
+    score: rawStressSource.score,
+    explanation: rawStressSource.explanation,
+    contributingSignals: rawStressSource.contributing_signals || rawStressSource.contributingSignals || [],
+    isExertionFiltered: rawStressSource.is_exertion_filtered ?? rawStressSource.isExertionFiltered ?? false,
+    mlModel: rawStressSource.ml_model || null,
+    baselineComparison: {
+      restingHr: rawStressSource.baseline_comparison?.resting_hr ?? rawStressSource.baselineComparison?.restingHr ?? clientStress.baselineComparison?.restingHr,
+      currentHr: rawStressSource.baseline_comparison?.current_hr ?? rawStressSource.baselineComparison?.currentHr ?? clientStress.baselineComparison?.currentHr,
+      hrDelta: rawStressSource.baseline_comparison?.hr_delta ?? rawStressSource.baselineComparison?.hrDelta ?? clientStress.baselineComparison?.hrDelta,
+      restingTemp: rawStressSource.baseline_comparison?.resting_temp ?? rawStressSource.baselineComparison?.restingTemp ?? clientStress.baselineComparison?.restingTemp,
+      currentTemp: rawStressSource.baseline_comparison?.current_temp ?? rawStressSource.baselineComparison?.currentTemp ?? clientStress.baselineComparison?.currentTemp,
+      accelMagnitude: rawStressSource.baseline_comparison?.accel_magnitude ?? rawStressSource.baselineComparison?.accelMagnitude ?? clientStress.baselineComparison?.accelMagnitude
+    }
+  } : clientStress;
 
   return (
     <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-24 lg:pb-12 space-y-6 animate-fadeIn text-left">
