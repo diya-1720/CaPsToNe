@@ -73,7 +73,8 @@ class PersonalizedPhysiologicalEngine:
             if hr is not None:
                 try:
                     hr_val = float(hr)
-                    if 35.0 <= hr_val <= 180.0:
+                    # Reject single-beat optical PPG dropout spikes (<45 or >165 BPM)
+                    if 45.0 <= hr_val <= 165.0:
                         resting_hrs.append(hr_val)
                 except (TypeError, ValueError):
                     pass
@@ -109,7 +110,7 @@ class PersonalizedPhysiologicalEngine:
                 arr_hr = filtered_hr
 
         rhr = round(float(np.mean(arr_hr)), 1)
-        hr_sd = round(max(3.5, min(14.0, float(np.std(arr_hr)))), 1)
+        hr_sd = round(max(3.5, min(9.5, float(np.std(arr_hr)))), 1)
 
         rspo2 = 98.5
         if resting_spo2s:
@@ -438,19 +439,22 @@ class PersonalizedPhysiologicalEngine:
             state = "LOW"
             explanation = "Elevated heart rate aligns cleanly with physical movement rather than resting strain."
         else:
-            # Personal Z-score resting cardiac response
-            if z_score <= 0.75:
+            # Continuous, strictly monotonic Z-score curve (zero boundary jumps)
+            if z_score <= 0.0:
                 contributing_signals.append(f"Resting pulse within personal corridor ({round(rhr, 1)} ± {round(hr_sd, 1)} BPM)")
-                score += max(-4.0, z_score * 5.0)
-            elif z_score <= 1.65:
+                score += max(-4.0, z_score * 2.5)
+            elif z_score <= 1.2:
+                contributing_signals.append(f"Resting pulse within personal corridor ({round(rhr, 1)} ± {round(hr_sd, 1)} BPM)")
+                score += z_score * 14.0
+            elif z_score <= 2.4:
                 contributing_signals.append(f"Mild resting elevation (+{round(hr_delta, 1)} BPM, +{round(z_score, 1)}σ) with low motion")
-                score += 18.0 + (z_score - 0.75) * 14.0
-            elif z_score <= 2.60:
+                score += 16.8 + (z_score - 1.2) * 20.0
+            elif z_score <= 4.0:
                 contributing_signals.append(f"Elevated resting pulse (+{round(hr_delta, 1)} BPM, +{round(z_score, 1)}σ) while still")
-                score += 31.0 + (z_score - 1.65) * 19.0
+                score += 40.8 + (z_score - 2.4) * 18.0
             else:
                 contributing_signals.append(f"High resting outlier (+{round(hr_delta, 1)} BPM, +{round(z_score, 1)}σ) while still")
-                score += 46.0 + min(22.0, (z_score - 2.60) * 10.0)
+                score += 69.6 + min(14.0, (z_score - 4.0) * 6.0)
 
             # Thermal supporting signal ONLY when probe has true skin contact (>= 32.0°C)
             if temp is not None:

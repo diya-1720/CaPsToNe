@@ -699,8 +699,8 @@ def post_sensor_reading(
     if temp_val is not None:
         try:
             temp_val = float(temp_val)
-            if temp_val < 25.0 or temp_val > 45.0:
-                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Skin temperature must be between 25.0°C and 45.0°C.")
+            if temp_val < 10.0 or temp_val > 48.0:
+                temp_val = None
         except ValueError:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid temperature format; numeric value expected.")
 
@@ -904,7 +904,7 @@ def retrain_personal_ml(current_user: dict = Depends(get_current_user)):
     """
     user_id = current_user["id"]
     rows = database.get_historical_readings(user_id, limit=500)
-    updated_baseline = database.recalculate_user_baseline_if_ready(user_id, engine)
+    updated_baseline = database.recalculate_user_baseline_if_ready(user_id, engine, force=True)
     fit_info = engine.fit_personal_model(user_id, rows)
     return {
         "status": "success",

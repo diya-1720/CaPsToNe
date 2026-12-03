@@ -55,20 +55,30 @@ bool buzzerActive = false;
 uint32_t buzzerStartTime = 0;
 volatile bool beatFlag = false;
 
-// ================= Helpers =================
+uint8_t g_mpuAddr = MPU6050_ADDR;
+
 void initMPU6050() {
-  Wire.beginTransmission(MPU6050_ADDR);
-  Wire.write(MPU_PWR_MGMT_1);
-  Wire.write(0x00);
-  Wire.endTransmission(true);
+  uint8_t candidates[2] = {0x68, 0x69};
+  for (uint8_t i = 0; i < 2; i++) {
+    Wire.beginTransmission(candidates[i]);
+    Wire.write(MPU_PWR_MGMT_1);
+    Wire.write(0x00);
+    if (Wire.endTransmission(true) == 0) {
+      g_mpuAddr = candidates[i];
+      Serial.print(F("[OK] MPU-6050 initialized at 0x"));
+      Serial.println(g_mpuAddr, HEX);
+      return;
+    }
+  }
+  Serial.println(F("[WARN] MPU-6050 not detected at 0x68 or 0x69"));
 }
 
 void readMPUAcceleration(int16_t &ax, int16_t &ay, int16_t &az) {
-  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.beginTransmission(g_mpuAddr);
   Wire.write(MPU_ACCEL_XOUT);
   Wire.endTransmission(false);
   
-  Wire.requestFrom((uint8_t)MPU6050_ADDR, (uint8_t)6);
+  Wire.requestFrom((uint8_t)g_mpuAddr, (uint8_t)6);
   if (Wire.available() >= 6) {
     ax = (Wire.read() << 8) | Wire.read();
     ay = (Wire.read() << 8) | Wire.read();

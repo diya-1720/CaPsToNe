@@ -22,6 +22,7 @@ export const AbnormalReadingPopup = ({
   telemetry,
   baselineData,
   onOpenTalk,
+  onOpenBreathing,
   onNavigate
 }) => {
   const [activeAlert, setActiveAlert] = useState(null);
@@ -80,7 +81,7 @@ export const AbnormalReadingPopup = ({
 
     let alertData = null;
     const baseHr = Number(baselineData?.restingHr) || 64.0;
-    const hr = telemetry?.heartRate;
+    const hr = telemetry?.stableHeartRate ?? telemetry?.heartRate;
     const spo2 = telemetry?.spo2;
     const temp = telemetry?.temperature;
     const fingerDetected = Boolean(telemetry?.fingerDetected);
@@ -88,7 +89,7 @@ export const AbnormalReadingPopup = ({
     
     // Check if user is actively in motion
     const activeActivities = ['Walking', 'Climbing Stairs', 'Gym', 'Running', 'Active', 'Exercise'];
-    const isMoving = Boolean(telemetry?.isMoving) || (accelMag > 1.20) || activeActivities.includes(telemetry?.activity);
+    const isMoving = Boolean(telemetry?.isMoving) || (accelMag > 1.20) || (accelMag < 0.80) || activeActivities.includes(telemetry?.activity);
 
     // Only evaluate heart rate when valid finger contact exists on the optical sensor
     if (fingerDetected && hr != null && hr > 0) {
@@ -184,6 +185,7 @@ export const AbnormalReadingPopup = ({
       setActiveAlert(null);
     }
   }, [
+    telemetry?.stableHeartRate,
     telemetry?.heartRate, 
     telemetry?.spo2, 
     telemetry?.temperature, 
@@ -339,17 +341,32 @@ export const AbnormalReadingPopup = ({
             </button>
           </div>
 
-          <div className="flex items-center justify-between pt-1 text-[11px]">
-            <button
-              onClick={() => {
-                handleDismiss();
-                if (onOpenTalk) onOpenTalk();
-              }}
-              className="font-bold uppercase tracking-wider text-[var(--text-primary)] hover:underline flex items-center gap-1"
-            >
-              <MessageCircle className="w-3.5 h-3.5 text-[var(--accent-green-dark)]" />
-              <span>Talk with AWEN →</span>
-            </button>
+          <div className="flex items-center justify-between flex-wrap gap-2 pt-1 text-[11px]">
+            <div className="flex items-center gap-3">
+              {onOpenBreathing && (
+                <button
+                  onClick={() => {
+                    handleDismiss();
+                    onOpenBreathing();
+                  }}
+                  className="font-bold uppercase tracking-wider px-2.5 py-1 bg-[var(--text-primary)] text-white hover:bg-[var(--accent-green-dark)] border border-[var(--border-strong)] shadow-[2px_2px_0px_#111] flex items-center gap-1"
+                >
+                  <Wind className="w-3.5 h-3.5" />
+                  <span>4-7-8 Breathing</span>
+                </button>
+              )}
+
+              <button
+                onClick={() => {
+                  handleDismiss();
+                  if (onOpenTalk) onOpenTalk();
+                }}
+                className="font-bold uppercase tracking-wider text-[var(--text-primary)] hover:underline flex items-center gap-1"
+              >
+                <MessageCircle className="w-3.5 h-3.5 text-[var(--accent-green-dark)]" />
+                <span>Talk with AWEN →</span>
+              </button>
+            </div>
 
             <button
               onClick={handleDismiss}

@@ -16,6 +16,7 @@ import { HealthReportModal } from './components/HealthReportModal';
 import { IoTConfigModal } from './components/IoTConfigModal';
 import { AbnormalReadingPopup } from './components/AbnormalReadingPopup';
 import { PrivacyModal } from './components/PrivacyModal';
+import { BreathingModal } from './components/BreathingModal';
 
 import { 
   Home, Sun, Compass, BarChart3, Bot, FileText, Settings, User, 
@@ -44,6 +45,7 @@ export default function App() {
   const [isIoTModalOpen, setIsIoTModalOpen] = useState(false);
   const [isPrivacyModalOpen, setIsPrivacyModalOpen] = useState(false);
   const [isProfileDropdownOpen, setIsProfileDropdownOpen] = useState(false);
+  const [isBreathingOpen, setIsBreathingOpen] = useState(false);
 
   const baselineEngineRef = useRef(new BaselineEngine(DEFAULT_BASELINE));
   const telemetryStreamRef = useRef(null);
@@ -72,6 +74,7 @@ export default function App() {
   const [awenState, setAwenState] = useState(null);
   const [userBaseline, setUserBaseline] = useState(null);
   const [backendStress, setBackendStress] = useState(null);
+  const stableStressRef = useRef({ score: null, status: null, updatedAt: 0, evaluation: null });
 
   // Keyboard shortcut listener: Ctrl+K / Cmd+K for Command Palette
   useEffect(() => {
@@ -107,7 +110,17 @@ export default function App() {
             setBackendStress(stressRes);
           }
           if (bslRes) {
-            setUserBaseline(bslRes);
+            setUserBaseline(prev => {
+              if (
+                prev &&
+                Math.abs((Number(prev.restingHr) || 0) - (Number(bslRes.restingHr) || 0)) < 0.2 &&
+                Math.abs((Number(prev.hrStdDev) || 0) - (Number(bslRes.hrStdDev) || 0)) < 0.2 &&
+                prev.confidence === bslRes.confidence
+              ) {
+                return prev;
+              }
+              return bslRes;
+            });
             if (baselineEngineRef.current) {
               baselineEngineRef.current.setBaseline(bslRes);
             }
@@ -167,12 +180,16 @@ export default function App() {
           hardwareConnectedTime: prev.hardwareConnectedTime || hwConnTime
         }));
 
-        // Throttled persistence of real hardware readings to SQLite (every 3.5 seconds when valid pulse is verified)
+        // Throttled persistence of stabilized hardware readings to SQLite (prevents noisy PPG artifact rows)
         const nowMs = Date.now();
-        if (reading.fingerDetected && reading.heartRate && (nowMs - lastPersistTime > 3500)) {
+        const hrToSave = reading.stableHeartRate ?? reading.heartRate;
+        if (reading.fingerDetected && hrToSave && hrToSave >= 42 && (nowMs - lastPersistTime > 3500)) {
           lastPersistTime = nowMs;
           apiService.saveReading({
             ...reading,
+            heart_rate: hrToSave,
+            heartRate: hrToSave,
+            bpm: hrToSave,
             timestamp_ist: istDateTime,
             hardware_connected_at: hwConnAt
           }).catch((e) => console.warn("Auto-persist reading failed:", e));
@@ -225,21 +242,24 @@ export default function App() {
     }
   }, [currentUser]);
 
-  // Compute baseline evaluation & Centralized AWEN State Engine via Unified Pipeline
+  // Compute baseline evaluation & Centralized AWEN State Engine via Unified Pipeline (with EMA Stress Stabilization)
   useEffect(() => {
     let isMounted = true;
     async function runAnalysis() {
       if (baselineEngineRef.current) {
-        const evalResult = await apiService.analyzeTelemetry(telemetry, baselineEngineRef.current, userBaseline);
+        const analysisTelemetry = telemetry?.fingerDetected && telemetry?.stableHeartRate
+          ? { ...telemetry, heartRate: telemetry.stableHeartRate, heart_rate: telemetry.stableHeartRate, bpm: telemetry.stableHeartRate }
+          : telemetry;
+        const evalResult = await apiService.analyzeTelemetry(analysisTelemetry, baselineEngineRef.current, userBaseline);
         if (!isMounted) return;
 
         // Compute AWEN State Engine Object (LEARNING, BALANCED, ACTIVE, WATCHFUL, WIND_DOWN)
-        // MPU-6050 physical movement dynamically drives ACTIVE state
-        const derivedActivity = telemetry?.isMoving ? "Walking" : (telemetry?.activity || "Resting");
+        const effectiveHr = analysisTelemetry?.heartRate || baselineEngineRef.current.baseline.restingHr;
+        const derivedActivity = analysisTelemetry?.isMoving ? "Walking" : (analysisTelemetry?.activity || "Resting");
         const computedState = stateEngine.evaluateState({
           observationMode: currentUser?.observation_mode || false,
           daysObserved: currentUser?.observation_day || 5,
-          heartRate: telemetry?.heartRate || baselineEngineRef.current.baseline.restingHr,
+          heartRate: effectiveHr,
           baselineHeartRate: baselineEngineRef.current.baseline.restingHr,
           activityState: derivedActivity,
           isNightMode: false
@@ -263,6 +283,43 @@ export default function App() {
             evalResult.emotionalState = "concerned";
           } else {
             evalResult.emotionalState = "happy";
+          }
+
+          // Smooth Stress Score with EMA + Hysteresis so single-second jitter does not bounce score
+          if (evalResult.stressIndicator && evalResult.stressIndicator.score != null) {
+            const rawScore = Number(evalResult.stressIndicator.score);
+            const prev = stableStressRef.current;
+            let smoothedScore = rawScore;
+            if (prev.score != null && (Date.now() - prev.updatedAt < 15000)) {
+              smoothedScore = Math.round(prev.score * 0.65 + rawScore * 0.35);
+            }
+            // Hysteresis around 40 and 70 thresholds (±2 pts deadband)
+            let stableStatus = evalResult.stressIndicator.status;
+            if (prev.status === 'LOW' && smoothedScore < 43) stableStatus = 'LOW';
+            else if (prev.status === 'ELEVATED' && smoothedScore >= 38 && smoothedScore < 73) stableStatus = 'ELEVATED';
+            else if (prev.status === 'POSSIBLE STRESS' && smoothedScore >= 67) stableStatus = 'POSSIBLE STRESS';
+            else if (smoothedScore >= 70) stableStatus = 'POSSIBLE STRESS';
+            else if (smoothedScore >= 40) stableStatus = 'ELEVATED';
+            else stableStatus = 'LOW';
+
+            evalResult.stressIndicator = {
+              ...evalResult.stressIndicator,
+              score: smoothedScore,
+              status: stableStatus
+            };
+            stableStressRef.current = {
+              score: smoothedScore,
+              status: stableStatus,
+              updatedAt: Date.now(),
+              evaluation: evalResult
+            };
+          } else if (
+            telemetry?.isHardware &&
+            stableStressRef.current.evaluation &&
+            (Date.now() - stableStressRef.current.updatedAt < 8000)
+          ) {
+            // 8-second grace hold if optical PPG briefly loses finger contact for 1-2s
+            evalResult.stressIndicator = stableStressRef.current.evaluation.stressIndicator;
           }
 
           setEvaluation(evalResult);
@@ -773,7 +830,13 @@ export default function App() {
         baselineData={baselineEngineRef.current?.baseline}
         latestReading={latestReading}
         onOpenTalk={handleOpenTalk}
+        onOpenBreathing={() => setIsBreathingOpen(true)}
         onNavigate={(tab) => setActiveTab(tab)}
+      />
+
+      <BreathingModal
+        isOpen={isBreathingOpen}
+        onClose={() => setIsBreathingOpen(false)}
       />
 
       {/* ── GLOBAL MODALS ── */}
@@ -784,6 +847,7 @@ export default function App() {
         onOpenHardware={() => setIsIoTModalOpen(true)}
         onOpenReport={() => setIsReportModalOpen(true)}
         onOpenPrivacy={() => setIsPrivacyModalOpen(true)}
+        onOpenBreathing={() => setIsBreathingOpen(true)}
       />
 
       <PrivacyModal

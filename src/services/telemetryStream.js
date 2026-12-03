@@ -48,6 +48,11 @@ export class TelemetryStream {
     this.pollAbortController = null;
     this.consecutiveFailures = 0;
 
+    // Rolling stabilization buffers (eliminates single-beat optical jitter in stress scoring)
+    this.hrWindow = [];
+    this.smoothedHr = null;
+    this.prevAccelMag = null;
+
     // Listen to device unplug/replug globally if supported
     if (typeof navigator !== 'undefined' && 'serial' in navigator) {
       navigator.serial.addEventListener('disconnect', (event) => {
@@ -259,8 +264,8 @@ export class TelemetryStream {
       if (this.rawLog.length > 25) this.rawLog.shift();
       if (this.onRawLine) this.onRawLine(rawLine);
 
-      // Normalize incoming ESP32 packet
-      const parsed = this.normalizeEsp32Data(rawData);
+      // Normalize incoming ESP32 packet & apply rolling jitter filter
+      const parsed = this._stabilizeTelemetry(this.normalizeEsp32Data(rawData));
 
       if (parsed) {
         if (!this.isHardwareConnected || this.connectionType !== "wifi") {
@@ -429,6 +434,7 @@ export class TelemetryStream {
       temperature: finalTemp,
       temp: finalTemp,
       hasTemperatureSensor: finalTemp !== null,
+      hasAccelAxes: Boolean(data.accel || data.accel_x !== undefined || data.ax !== undefined),
       accel: accelObj,
       accelMagnitude: accelMag,
       accel_magnitude: accelMag,
@@ -507,9 +513,13 @@ export class TelemetryStream {
         // Extract IR amplitude
         if (data.ir !== undefined && data.ir !== null) ir = Number(data.ir);
 
-        // Extract MPU-6050 Accel
+        // Extract MPU-6050 Accel (nested, flat accel_x/y/z, or ax/ay/az)
         if (data.accel && typeof data.accel === 'object') {
           accel = data.accel;
+        } else if (data.accel_x !== undefined || data.accel_y !== undefined || data.accel_z !== undefined) {
+          accel = { x: data.accel_x, y: data.accel_y, z: data.accel_z };
+        } else if (data.ax !== undefined || data.ay !== undefined || data.az !== undefined) {
+          accel = { x: data.ax, y: data.ay, z: data.az };
         }
         if (data.moving !== undefined) {
           isMoving = Boolean(data.moving);
@@ -549,6 +559,9 @@ export class TelemetryStream {
       const irMatch = cleanLine.match(/ir\s*[:=]?\s*([0-9.]+)/i);
       if (irMatch) ir = Number(irMatch[1]);
     }
+    let regexAccelMag = null;
+    const magMatch = cleanLine.match(/(?:accel(?:_mag(?:nitude)?)?|motion|mot)\s*[:=]\s*([0-9.]+)/i);
+    if (magMatch) regexAccelMag = Number(magMatch[1]);
 
     // Strategy 3: Comma-Separated Numbers (e.g. "72, 98.5, 36.6")
     if (bpm === null || isNaN(bpm)) {
@@ -574,7 +587,8 @@ export class TelemetryStream {
                     (spo2 !== null && !isNaN(spo2)) || 
                     (temp !== null && !isNaN(temp)) || 
                     accel || 
-                    (rawData && (rawData.moving !== undefined || rawData.finger !== undefined || rawData.finger_detected !== undefined || rawData.device_id || rawData.status || rawData.connected !== undefined));
+                    (regexAccelMag !== null && !isNaN(regexAccelMag)) ||
+                    (rawData && (rawData.motion !== undefined || rawData.accel_magnitude !== undefined || rawData.moving !== undefined || rawData.finger !== undefined || rawData.finger_detected !== undefined || rawData.device_id || rawData.status || rawData.connected !== undefined));
 
     if (!hasData) {
       return null;
@@ -598,7 +612,7 @@ export class TelemetryStream {
       finalTemp = Math.round(temp * 10) / 10;
     }
 
-    // Process MPU-6050 3-Axis Accelerometer & Magnitude
+    // Process MPU-6050 3-Axis Accelerometer & Magnitude (supports accel{}, accel_magnitude, motion, accel_g, regex)
     let accelObj = null;
     let accelMag = 1.0;
     if (accel && typeof accel === 'object') {
@@ -611,8 +625,16 @@ export class TelemetryStream {
         z: Math.round(z * 100) / 100
       };
       accelMag = Math.sqrt(x * x + y * y + z * z);
-    } else if (rawData?.accel_magnitude !== undefined && !isNaN(Number(rawData.accel_magnitude))) {
+    } else if (rawData?.accel_magnitude !== undefined && rawData?.accel_magnitude !== null && !isNaN(Number(rawData.accel_magnitude))) {
       accelMag = Number(rawData.accel_magnitude);
+    } else if (rawData?.motion !== undefined && rawData?.motion !== null && !isNaN(Number(rawData.motion))) {
+      accelMag = Number(rawData.motion);
+    } else if (rawData?.mot !== undefined && rawData?.mot !== null && !isNaN(Number(rawData.mot))) {
+      accelMag = Number(rawData.mot);
+    } else if (rawData?.accel_g !== undefined && rawData?.accel_g !== null && !isNaN(Number(rawData.accel_g))) {
+      accelMag = Number(rawData.accel_g);
+    } else if (regexAccelMag !== null && !isNaN(regexAccelMag)) {
+      accelMag = regexAccelMag;
     }
     accelMag = Math.round(accelMag * 100) / 100;
 
@@ -647,8 +669,10 @@ export class TelemetryStream {
       spo2: finalSpo2,
       temperature: finalTemp,
       hasTemperatureSensor: finalTemp !== null,
+      hasAccelAxes: Boolean(accelObj),
       accel: accelObj || { x: 0.0, y: 0.0, z: 1.0 },
       accelMagnitude: accelMag,
+      accel_magnitude: accelMag,
       isMoving: isMoving,
       activity: derivedActivity,
       mood: currentMood,
@@ -741,8 +765,10 @@ export class TelemetryStream {
               if (this.rawLog.length > 25) this.rawLog.shift();
               if (this.onRawLine) this.onRawLine(trimmed);
 
-              // Parse packet
-              const parsed = TelemetryStream.parseSerialPacket(trimmed, this.currentActivity, this.currentMood);
+              // Parse & stabilize packet (handles scalar motion & rejects single-beat optical dropouts)
+              const parsed = this._stabilizeTelemetry(
+                TelemetryStream.parseSerialPacket(trimmed, this.currentActivity, this.currentMood)
+              );
               if (parsed && this.onReading) {
                 this.lastPacketTime = Date.now();
                 this.onReading(parsed);
@@ -768,10 +794,55 @@ export class TelemetryStream {
     }
   }
 
+  _stabilizeTelemetry(parsed) {
+    if (!parsed) return null;
+
+    // 1. Delta-g motion enhancement (catches mild shakes even when scalar |a| hovers near 1.1g)
+    const mag = Number(parsed.accelMagnitude ?? parsed.accel_magnitude ?? 1.0);
+    const deltaG = this.prevAccelMag !== null ? Math.abs(mag - this.prevAccelMag) : 0;
+    this.prevAccelMag = mag;
+    if (!parsed.isMoving && deltaG >= 0.12) {
+      parsed.isMoving = true;
+      parsed.moving = true;
+      if (parsed.activity === 'Resting') parsed.activity = 'Walking';
+    }
+    parsed.accelDeltaG = Math.round(deltaG * 100) / 100;
+
+    // 2. Rolling 6-sample trimmed median + EMA stabilization for heart rate
+    const rawHr = parsed.heartRate != null ? Number(parsed.heartRate) : null;
+    if (parsed.fingerDetected && rawHr !== null && !isNaN(rawHr) && rawHr >= 35 && rawHr <= 220) {
+      // Guard against single-frame optical PPG artifact drops (<45 BPM when prior median >58)
+      const prevAnchor = this.smoothedHr;
+      const isArtifactDrop = prevAnchor !== null && prevAnchor > 58 && rawHr < 45;
+      if (!isArtifactDrop) {
+        this.hrWindow.push(rawHr);
+        if (this.hrWindow.length > 6) this.hrWindow.shift();
+      }
+      if (this.hrWindow.length > 0) {
+        const sorted = [...this.hrWindow].sort((a, b) => a - b);
+        const mid = Math.floor(sorted.length / 2);
+        const medianHr = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+        this.smoothedHr = this.smoothedHr === null
+          ? medianHr
+          : Math.round((this.smoothedHr * 0.55 + medianHr * 0.45) * 10) / 10;
+      }
+    } else if (!parsed.fingerDetected) {
+      this.hrWindow = [];
+      this.smoothedHr = null;
+    }
+
+    parsed.rawHeartRate = rawHr;
+    parsed.stableHeartRate = this.smoothedHr !== null ? this.smoothedHr : rawHr;
+    return parsed;
+  }
+
   /**
    * Disconnect physical hardware and cleanly release serial port
    */
   async disconnectHardware() {
+    this.hrWindow = [];
+    this.smoothedHr = null;
+    this.prevAccelMag = null;
     this.isHardwareConnected = false;
     this.hardwareState = "DISCONNECTED";
     this.connectionType = null;

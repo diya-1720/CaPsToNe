@@ -763,12 +763,25 @@ def get_weekly_history(user_id: str, days: int = 7) -> list:
     ]
 
 
-def recalculate_user_baseline_if_ready(user_id: str, ml_engine) -> Optional[dict]:
+def recalculate_user_baseline_if_ready(user_id: str, ml_engine, force: bool = False) -> Optional[dict]:
     """
     Learns personalized resting baseline from real SQLite readings using IQR filtering,
-    and updates user_baselines when at least 5 genuine resting samples exist.
+    throttled on background saves so live Z-score thresholds remain stable while streaming.
     """
+    existing = get_user_baseline(user_id)
     rows = get_historical_readings(user_id, limit=500)
+    if not force and existing and existing.get("updatedAt"):
+        try:
+            last_upd = datetime.fromisoformat(str(existing["updatedAt"]).replace("Z", "+00:00"))
+            if last_upd.tzinfo is not None:
+                last_upd = last_upd.replace(tzinfo=None)
+            age_sec = (datetime.utcnow() - last_upd).total_seconds()
+            prev_samples = int(existing.get("samples") or 0)
+            if age_sec < 25.0 and abs(len(rows) - prev_samples) < 5:
+                return existing
+        except Exception:
+            pass
+
     learned = ml_engine.compute_learned_baseline(rows)
     if not learned:
         return None

@@ -24,7 +24,8 @@ export const CommandPalette = ({
   onNavigate, 
   onOpenHardware, 
   onOpenReport,
-  onOpenPrivacy 
+  onOpenPrivacy,
+  onOpenBreathing
 }) => {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -41,6 +42,7 @@ export const CommandPalette = ({
     { id: 'about', label: 'About Page: Hardware Architecture & Privacy', category: 'Navigation', icon: Info, action: () => onNavigate('settings-about') },
     { id: 'you', label: 'Go to Profile & Baseline (YouScreen)', category: 'Navigation', icon: User, action: () => onNavigate('you') },
     // Actions
+    { id: 'breathing', label: 'Start 4-7-8 Guided Breathing Activity', category: 'Live Actions', icon: Sparkles, action: () => { onClose(); onOpenBreathing && onOpenBreathing(); } },
     { id: 'privacy', label: 'Read Privacy & Data Sovereignty Note (Local Guarantee)', category: 'Live Actions', icon: Shield, action: () => { onClose(); onOpenPrivacy && onOpenPrivacy(); } },
     { id: 'report', label: 'Generate Clinical Health Report (PDF/JSON)', category: 'Live Actions', icon: FileText, action: () => { onClose(); onOpenReport(); } },
     { id: 'hardware', label: 'ESP32 Hardware & Web Serial Controls', category: 'Live Actions', icon: Cpu, action: () => { onClose(); onOpenHardware(); } },

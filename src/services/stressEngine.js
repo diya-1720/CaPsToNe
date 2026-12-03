@@ -54,19 +54,22 @@ export const calculateStressIndicator = ({
     state = 'LOW';
     explanation = 'Elevated heart rate aligns cleanly with physical movement rather than resting strain.';
   } else {
-    // Personal Z-score resting cardiac response
-    if (zScore <= 0.75) {
+    // Continuous, strictly monotonic Z-score resting curve (zero boundary jumps)
+    if (zScore <= 0.0) {
       contributingSignals.push(`Resting pulse within personal corridor (${rhr.toFixed(1)} ± ${hrStdDev.toFixed(1)} BPM)`);
-      score += Math.max(-4.0, zScore * 5.0);
-    } else if (zScore <= 1.65) {
+      score += Math.max(-4.0, zScore * 2.5);
+    } else if (zScore <= 1.2) {
+      contributingSignals.push(`Resting pulse within personal corridor (${rhr.toFixed(1)} ± ${hrStdDev.toFixed(1)} BPM)`);
+      score += zScore * 14.0;
+    } else if (zScore <= 2.4) {
       contributingSignals.push(`Mild resting elevation (+${hrDelta.toFixed(1)} BPM, +${zScore.toFixed(1)}σ) with low motion`);
-      score += 18.0 + (zScore - 0.75) * 14.0;
-    } else if (zScore <= 2.60) {
+      score += 16.8 + (zScore - 1.2) * 20.0;
+    } else if (zScore <= 4.0) {
       contributingSignals.push(`Elevated resting pulse (+${hrDelta.toFixed(1)} BPM, +${zScore.toFixed(1)}σ) while still`);
-      score += 31.0 + (zScore - 1.65) * 19.0;
+      score += 40.8 + (zScore - 2.4) * 18.0;
     } else {
       contributingSignals.push(`High resting outlier (+${hrDelta.toFixed(1)} BPM, +${zScore.toFixed(1)}σ) while still`);
-      score += 46.0 + Math.min(22.0, (zScore - 2.60) * 10.0);
+      score += 69.6 + Math.min(14.0, (zScore - 4.0) * 6.0);
     }
 
     // Thermal gate: only count skin warmth when probe has real contact (>= 32.0°C)

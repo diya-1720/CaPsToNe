@@ -247,11 +247,11 @@ export const TodayScreen = ({
     }
   };
 
-  // Derive Current Telemetry Input for Real Stress Indicator
-  const isLiveStream = Boolean(isConnected && telemetry?.fingerDetected && telemetry?.heartRate != null);
+  // Derive Current Telemetry Input for Real Stress Indicator (uses stabilized HR + live hold)
+  const isLiveStream = Boolean(isConnected && ((telemetry?.fingerDetected && telemetry?.heartRate != null) || evaluation?.stressIndicator?.score != null));
   
   const activeReading = isLiveStream ? {
-    heartRate: telemetry.heartRate,
+    heartRate: telemetry.stableHeartRate ?? telemetry.heartRate ?? evaluation?.stressIndicator?.baselineComparison?.currentHr,
     temperature: telemetry.temperature,
     accelMagnitude: telemetry.accelMagnitude != null ? telemetry.accelMagnitude : 1.0,
     activity: telemetry.activity || (telemetry?.isMoving ? "Walking" : "Resting"),

@@ -80,10 +80,12 @@ export const HomeScreen = ({
   const fingerDetected = Boolean(telemetry?.fingerDetected);
   const isMoving = Boolean(telemetry?.isMoving);
   const accel = telemetry?.accel || { x: 0.0, y: 0.0, z: 1.0 };
-  const accelMagnitude = telemetry?.accelMagnitude ? Number(telemetry.accelMagnitude).toFixed(2) : '1.00';
+  const hasAccelAxes = Boolean(telemetry?.hasAccelAxes);
+  const accelMagnitude = telemetry?.accelMagnitude != null ? Number(telemetry.accelMagnitude).toFixed(2) : '1.00';
 
   // Strict Separation: LIVE vitals exist ONLY when hardware is actively streaming with valid signal
   const liveHr = (isConnected && fingerDetected && telemetry?.heartRate != null) ? telemetry.heartRate : null;
+  const stableHr = (isConnected && fingerDetected) ? (telemetry?.stableHeartRate ?? liveHr) : null;
   const liveSpo2 = (isConnected && fingerDetected && telemetry?.spo2 != null) ? telemetry.spo2 : null;
   const liveTemp = (isConnected && telemetry?.temperature != null) ? telemetry.temperature : null;
   const liveActivity = isConnected ? (telemetry?.activity || (isMoving ? "Walking" : "Resting")) : null;
@@ -151,9 +153,9 @@ export const HomeScreen = ({
   const restingHr = baselineData?.restingHr ? Number(baselineData.restingHr).toFixed(1) : '64.0';
   const hrStdDevVal = baselineData?.hrStdDev ? Number(baselineData.hrStdDev).toFixed(1) : '4.8';
 
-  const activeStress = (isConnected && fingerDetected && liveHr != null)
+  const activeStress = (isConnected && (evaluation?.stressIndicator?.score != null || (fingerDetected && stableHr != null)))
     ? (evaluation?.stressIndicator || calculateStressIndicator({
-        heartRate: liveHr,
+        heartRate: stableHr,
         temperature: liveTemp,
         accelMagnitude: Number(accelMagnitude),
         activity: liveActivity || 'Resting',
@@ -797,7 +799,11 @@ export const HomeScreen = ({
                   </span>
                 </div>
                 <div className="h-4 w-full pt-0.5 text-[9px] font-mono text-[var(--text-muted)] truncate">
-                  {isConnected ? `X:${accel.x.toFixed(2)} Y:${accel.y.toFixed(2)} Z:${accel.z.toFixed(2)}` : 'No IMU stream'}
+                  {!isConnected
+                    ? 'No IMU stream'
+                    : hasAccelAxes
+                      ? `X:${Number(accel.x).toFixed(2)} Y:${Number(accel.y).toFixed(2)} Z:${Number(accel.z).toFixed(2)}`
+                      : `Scalar |a| IMU${telemetry?.accelDeltaG ? ` · Δ${telemetry.accelDeltaG}g` : ''}`}
                 </div>
               </div>
 
@@ -817,7 +823,7 @@ export const HomeScreen = ({
             </div>
 
             {historicalReading ? (
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs font-mono pt-1">
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 text-xs font-mono pt-1">
                 <div>
                   <span className="text-[10px] text-[var(--text-muted)] uppercase block font-bold">Recorded Time (IST)</span>
                   <span className="font-bold text-[var(--text-primary)] block">
@@ -840,6 +846,12 @@ export const HomeScreen = ({
                   <span className="text-[10px] text-[var(--text-muted)] uppercase block font-bold">Skin Temp</span>
                   <span className="text-sm font-bold text-[var(--text-primary)] block">
                     {historicalReading.temperature ? `${historicalReading.temperature}°C` : '--'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-[var(--text-muted)] uppercase block font-bold">Motion |a|</span>
+                  <span className="text-sm font-bold text-[var(--text-primary)] block">
+                    {historicalReading.accel_magnitude != null ? `${Number(historicalReading.accel_magnitude).toFixed(2)}g` : '1.00g'}
                   </span>
                 </div>
                 <div>
