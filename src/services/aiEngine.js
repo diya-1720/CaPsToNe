@@ -243,30 +243,35 @@ export class AwenAiEngine {
   /**
    * AWEN Human Conversational Engine powered by Backend Gemini API
    */
-  async generateChatReply(userMessage, telemetry, context = {}, history = []) {
+  async generateChatTurn(userMessage, telemetry, context = {}, history = [], sessionId = null) {
     const msg = (userMessage || "").trim();
 
     // 1. Safety Priority Override Check (immediate pre-flight check)
     const safetyCheck = this.evaluateSafetyGuardrails(msg, telemetry);
     if (safetyCheck.triggered) {
-      return safetyCheck.reply;
+      return { reply: safetyCheck.reply, session_id: sessionId, source: 'safety_guardrail' };
     }
 
-    // 2. Call FastAPI Backend Gemini Service
+    // 2. Call FastAPI Backend Gemini Service with persistent session & memory
     try {
       const fullContext = {
         telemetry,
         ...context
       };
-      const res = await apiService.sendChatMessage(msg, fullContext, history);
+      const res = await apiService.sendChatMessage(msg, fullContext, history, sessionId);
       if (res && res.reply) {
-        return res.reply;
+        return res;
       }
-      return "AI service temporarily unavailable.";
+      return { reply: "AI service temporarily unavailable.", session_id: sessionId };
     } catch (err) {
       console.error("AWEN Gemini backend communication error:", err);
-      return "AI service temporarily unavailable.";
+      return { reply: "AI service temporarily unavailable.", session_id: sessionId };
     }
+  }
+
+  async generateChatReply(userMessage, telemetry, context = {}, history = [], sessionId = null) {
+    const res = await this.generateChatTurn(userMessage, telemetry, context, history, sessionId);
+    return res.reply;
   }
 }
 

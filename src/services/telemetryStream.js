@@ -52,6 +52,8 @@ export class TelemetryStream {
     this.hrWindow = [];
     this.smoothedHr = null;
     this.prevAccelMag = null;
+    this.lastValidFingerMs = 0;
+    this.lastValidSpo2 = null;
 
     // Listen to device unplug/replug globally if supported
     if (typeof navigator !== 'undefined' && 'serial' in navigator) {
@@ -412,7 +414,7 @@ export class TelemetryStream {
       try {
         ipAddress = (new URL(this.esp32BaseUrl)).hostname;
       } catch {
-        ipAddress = "172.17.106.254";
+        ipAddress = "10.140.154.254";
       }
     }
 
@@ -443,6 +445,8 @@ export class TelemetryStream {
       fingerDetected: fingerDetected,
       finger: fingerDetected,
       abnormal: abnormal,
+      careAck: Boolean(data.care_ack || data.careAck),
+      careReminderActive: Boolean(data.care_reminder_active || data.careReminderActive),
       activity: derivedActivity,
       mood: this.currentMood,
       isHardware: true,
@@ -679,6 +683,8 @@ export class TelemetryStream {
       isHardware: true,
       ir: ir,
       fingerDetected: fingerDetected,
+      careAck: Boolean(rawData?.care_ack || rawData?.careAck),
+      careReminderActive: Boolean(rawData?.care_reminder_active || rawData?.careReminderActive),
       sqi: fingerDetected ? 95 : 15,
       sqiStatus: fingerDetected ? "Optimal Signal" : "Awaiting Contact"
     };
@@ -808,9 +814,15 @@ export class TelemetryStream {
     }
     parsed.accelDeltaG = Math.round(deltaG * 100) / 100;
 
-    // 2. Rolling 6-sample trimmed median + EMA stabilization for heart rate
+    // 2. Rolling 6-sample trimmed median + EMA stabilization + 3.5s finger-contact grace hold
     const rawHr = parsed.heartRate != null ? Number(parsed.heartRate) : null;
+    const rawSpo2 = parsed.spo2 != null ? Number(parsed.spo2) : null;
+    const nowMs = Date.now();
     if (parsed.fingerDetected && rawHr !== null && !isNaN(rawHr) && rawHr >= 35 && rawHr <= 220) {
+      this.lastValidFingerMs = nowMs;
+      if (rawSpo2 !== null && !isNaN(rawSpo2) && rawSpo2 >= 75 && rawSpo2 <= 100) {
+        this.lastValidSpo2 = rawSpo2;
+      }
       // Guard against single-frame optical PPG artifact drops (<45 BPM when prior median >58)
       const prevAnchor = this.smoothedHr;
       const isArtifactDrop = prevAnchor !== null && prevAnchor > 58 && rawHr < 45;
@@ -827,8 +839,20 @@ export class TelemetryStream {
           : Math.round((this.smoothedHr * 0.55 + medianHr * 0.45) * 10) / 10;
       }
     } else if (!parsed.fingerDetected) {
-      this.hrWindow = [];
-      this.smoothedHr = null;
+      if (this.smoothedHr !== null && (nowMs - this.lastValidFingerMs <= 3500)) {
+        // Hold last steady optical readout across brief 1-3s inter-beat / I2C gaps
+        parsed.fingerDetected = true;
+        parsed.finger = true;
+        parsed.heartRate = this.smoothedHr;
+        parsed.heart_rate = this.smoothedHr;
+        parsed.bpm = this.smoothedHr;
+        if (this.lastValidSpo2 !== null) parsed.spo2 = this.lastValidSpo2;
+        parsed.sqiStatus = "Steady (Optical Hold)";
+      } else {
+        this.hrWindow = [];
+        this.smoothedHr = null;
+        this.lastValidSpo2 = null;
+      }
     }
 
     parsed.rawHeartRate = rawHr;
@@ -843,6 +867,8 @@ export class TelemetryStream {
     this.hrWindow = [];
     this.smoothedHr = null;
     this.prevAccelMag = null;
+    this.lastValidFingerMs = 0;
+    this.lastValidSpo2 = null;
     this.isHardwareConnected = false;
     this.hardwareState = "DISCONNECTED";
     this.connectionType = null;
@@ -914,6 +940,85 @@ export class TelemetryStream {
         sqiStatus: "High"
       });
     }
+  }
+
+  /**
+   * Sends a Care / Medicine Reminder trigger to connected ESP32 hardware
+   * via USB Web Serial (if active) or FastAPI Wi-Fi bridge (/api/esp32/remind).
+   */
+  async sendHardwareReminder(label, doseNote = '') {
+    const cleanLabel = String(label || 'Routine Care').trim().slice(0, 24);
+    let sentViaSerial = false;
+
+    if (this.connectionType === 'serial' && this.serialPort?.writable && !this.serialPort.writable.locked) {
+      let writer = null;
+      try {
+        writer = this.serialPort.writable.getWriter();
+        const cmd = JSON.stringify({ cmd: 'remind', label: cleanLabel }) + '\n';
+        await writer.write(new TextEncoder().encode(cmd));
+        sentViaSerial = true;
+      } catch (e) {
+        console.warn('Web Serial remind write skipped:', e.message);
+      } finally {
+        if (writer) {
+          try { writer.releaseLock(); } catch {}
+        }
+      }
+    }
+
+    try {
+      const host = typeof window !== 'undefined' && window.location?.hostname ? window.location.hostname : '127.0.0.1';
+      const apiBase = (import.meta.env?.VITE_API_URL || `http://${host}:8000`).replace(/\/+$/, '');
+      const res = await fetch(`${apiBase}/api/esp32/remind`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: cleanLabel,
+          dose_note: doseNote || '',
+          ip: this.esp32BaseUrl || undefined
+        })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        return { ...data, sentViaSerial };
+      }
+    } catch (e) {
+      console.warn('ESP32 Wi-Fi remind dispatch error:', e.message);
+    }
+    return { dispatched: sentViaSerial, sentViaSerial, label: cleanLabel };
+  }
+
+  /**
+   * Lightweight breath phase text sync to ESP32 OLED (only when user enables OLED sync).
+   */
+  async sendBreathPhase(phase = 'OFF') {
+    const cleanPhase = String(phase || 'OFF').trim().slice(0, 18);
+    if (this.connectionType === 'serial' && this.serialPort?.writable && !this.serialPort.writable.locked) {
+      let writer = null;
+      try {
+        writer = this.serialPort.writable.getWriter();
+        const cmd = JSON.stringify({ cmd: 'breathe', phase: cleanPhase }) + '\n';
+        await writer.write(new TextEncoder().encode(cmd));
+        return { dispatched: true, sentViaSerial: true, phase: cleanPhase };
+      } catch {} finally {
+        if (writer) {
+          try { writer.releaseLock(); } catch {}
+        }
+      }
+    }
+
+    if (!this.isHardwareConnected) return { dispatched: false, phase: cleanPhase };
+    try {
+      const host = typeof window !== 'undefined' && window.location?.hostname ? window.location.hostname : '127.0.0.1';
+      const apiBase = (import.meta.env?.VITE_API_URL || `http://${host}:8000`).replace(/\/+$/, '');
+      const res = await fetch(`${apiBase}/api/esp32/breathe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phase: cleanPhase, ip: this.esp32BaseUrl || undefined })
+      });
+      if (res.ok) return await res.json();
+    } catch {}
+    return { dispatched: false, phase: cleanPhase };
   }
 
   /**

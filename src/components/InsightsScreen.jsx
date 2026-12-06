@@ -75,7 +75,7 @@ export const InsightsScreen = ({ baselineData, currentUser }) => {
   const stabilityPct = validCoords.length > 0 ? Math.round((insideCorridorCount / validCoords.length) * 100) : null;
 
   return (
-    <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-24 lg:pb-12 space-y-6 animate-fadeIn text-left">
+    <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-10 space-y-6 animate-fadeIn text-left">
       
       {/* ── 1. HEADER & TIMEFRAME CONTROLS ── */}
       <div className="neo-surface p-5 sm:p-7 bg-[var(--surface-primary)] border-2 border-[var(--border-strong)] shadow-[4px_4px_0px_#111] flex flex-wrap items-center justify-between gap-4">

@@ -236,6 +236,8 @@ class PersonalizedPhysiologicalEngine:
         is_moving: bool = False,
         user_id: Optional[str] = None,
         observation_mode: bool = False,
+        context_offset_bpm: float = 0.0,
+        context_reason: str = "",
     ) -> dict:
         """
         Analyze live telemetry relative to personal baseline, 3D IMU motion context,
@@ -257,7 +259,7 @@ class PersonalizedPhysiologicalEngine:
         if motion_detected and act_config["hr_offset"] == 0:
             act_config = {"hr_offset": 22, "temp_offset": 0.4}
 
-        expected_hr = rhr + act_config["hr_offset"]
+        expected_hr = rhr + act_config["hr_offset"] + (context_offset_bpm if act_config["hr_offset"] == 0 else 0.0)
         hr_delta = float(hr) - expected_hr
         raw_resting_delta = float(hr) - rhr
 
@@ -311,6 +313,8 @@ class PersonalizedPhysiologicalEngine:
             checkin_mood=mood,
             user_id=user_id,
             observation_mode=observation_mode,
+            context_offset_bpm=context_offset_bpm,
+            context_reason=context_reason,
         )
 
         return {
@@ -394,11 +398,13 @@ class PersonalizedPhysiologicalEngine:
         checkin_notes: Optional[str] = None,
         user_id: Optional[str] = None,
         observation_mode: bool = False,
+        context_offset_bpm: float = 0.0,
+        context_reason: str = "",
     ) -> dict:
         """
         Computes unified Stress Indicator (0–100) using:
         1) 3D IMU motion gating (|a| > 1.20g or |a| < 0.80g)
-        2) Personal Z-score (hr_delta / max(3.5, hr_std_dev))
+        2) Personal Z-score (hr_delta / max(3.5, hr_std_dev)) with Adaptive Context Corridor
         3) Thermal skin-contact validity gate (temp >= 32.0°C)
         4) Per-user IsolationForest multivariate anomaly blend
         """
@@ -411,40 +417,48 @@ class PersonalizedPhysiologicalEngine:
                 "is_exertion_filtered": False,
                 "ml_model": {"trained": False, "sample_count": 0},
                 "baseline_comparison": None,
+                "context_adjustment": {"offset_bpm": round(float(context_offset_bpm or 0.0), 1), "reason": context_reason or "", "effective_resting_hr": None},
             }
 
         user_b = user_baseline or {}
         rhr = float(user_b.get("resting_hr") or user_b.get("restingHr") or self.baseline["resting_hr"])
         rtemp = float(user_b.get("resting_temp") or user_b.get("restingTemp") or self.baseline["resting_temp"])
         hr_sd = max(3.5, float(user_b.get("hr_std_dev") or user_b.get("hrStdDev") or user_b.get("hr_variance") or self.baseline["hr_std_dev"]))
+        ctx_offset = max(0.0, float(context_offset_bpm or 0.0))
+        effective_rhr = rhr + ctx_offset
 
         accel_mag = float(accel_magnitude) if accel_magnitude is not None else 1.0
         hr_val = float(hr)
-        hr_delta = hr_val - rhr
+        hr_delta = hr_val - effective_rhr
         z_score = hr_delta / hr_sd
 
         active_activities = {"Walking", "Climbing Stairs", "Gym", "Running", "Active", "Exercise"}
         is_active = (accel_mag > 1.20) or (accel_mag < 0.80) or bool(is_moving) or (activity in active_activities)
-        is_exertion_explained = is_active and (hr_delta > 0)
+        is_exertion_explained = is_active and ((hr_val - rhr) > 0)
 
         ml_info = self._score_with_isolation_forest(user_id, hr_val, temp, accel_mag, rtemp)
         contributing_signals: List[str] = []
+        if ctx_offset > 0:
+            reason_lbl = context_reason or "Check-in context"
+            contributing_signals.append(
+                f"Adaptive Context Corridor active (+{ctx_offset:.1f} BPM tolerance for {reason_lbl}) preventing false alert"
+            )
         base_score = 16.0
         score = base_score
 
         if is_exertion_explained:
-            contributing_signals.append(f"Heart rate elevation ({hr_delta:+.1f} BPM) explained by movement ({activity})")
+            contributing_signals.append(f"Heart rate elevation ({(hr_val - rhr):+.1f} BPM) explained by movement ({activity})")
             contributing_signals.append(f"3D IMU exertion gate active ({round(accel_mag, 2)}g)")
-            score = min(34.0, base_score + max(0.0, hr_delta) * 0.10)
+            score = min(34.0, base_score + max(0.0, hr_val - rhr) * 0.10)
             state = "LOW"
             explanation = "Elevated heart rate aligns cleanly with physical movement rather than resting strain."
         else:
             # Continuous, strictly monotonic Z-score curve (zero boundary jumps)
             if z_score <= 0.0:
-                contributing_signals.append(f"Resting pulse within personal corridor ({round(rhr, 1)} ± {round(hr_sd, 1)} BPM)")
+                contributing_signals.append(f"Resting pulse within personal corridor ({round(effective_rhr, 1)} ± {round(hr_sd, 1)} BPM)")
                 score += max(-4.0, z_score * 2.5)
             elif z_score <= 1.2:
-                contributing_signals.append(f"Resting pulse within personal corridor ({round(rhr, 1)} ± {round(hr_sd, 1)} BPM)")
+                contributing_signals.append(f"Resting pulse within personal corridor ({round(effective_rhr, 1)} ± {round(hr_sd, 1)} BPM)")
                 score += z_score * 14.0
             elif z_score <= 2.4:
                 contributing_signals.append(f"Mild resting elevation (+{round(hr_delta, 1)} BPM, +{round(z_score, 1)}σ) with low motion")
@@ -509,8 +523,14 @@ class PersonalizedPhysiologicalEngine:
             "contributing_signals": contributing_signals,
             "is_exertion_filtered": is_exertion_explained,
             "ml_model": ml_info,
+            "context_adjustment": {
+                "offset_bpm": round(ctx_offset, 1),
+                "reason": context_reason or "",
+                "effective_resting_hr": round(effective_rhr, 1),
+            },
             "baseline_comparison": {
                 "resting_hr": round(rhr, 1),
+                "effective_resting_hr": round(effective_rhr, 1),
                 "current_hr": round(hr_val, 1),
                 "hr_delta": round(hr_delta, 1),
                 "z_score": round(z_score, 2),
@@ -547,10 +567,15 @@ def test_stress_algorithm_logic():
     assert fit_res["trained"] is True and fit_res["sample_count"] == 20, f"Expected trained IF, got {fit_res}"
     s5 = eng.calculate_stress_indicator(hr=96.0, temp=37.4, accel_magnitude=1.0, user_baseline=base, user_id="test_u1")
     assert s5["ml_model"]["trained"] is True and s5["status"] == "POSSIBLE STRESS", f"Expected trained IF outlier, got {s5}"
+
+    # Verify Adaptive Context Corridor (+5.0 BPM tolerance prevents false mild elevation)
+    s6 = eng.calculate_stress_indicator(hr=71.0, temp=36.6, accel_magnitude=1.0, user_baseline=base, context_offset_bpm=5.0, context_reason="Caffeine")
+    assert s6["status"] == "LOW" and s6["context_adjustment"]["offset_bpm"] == 5.0, f"Expected LOW with context offset, got {s6}"
     return {
         "normal": s1["score"],
         "warm_probe_excluded": s2["score"],
         "multi_signal_rest": s3["score"],
         "walking_gated": s4["score"],
         "if_outlier": s5["score"],
+        "context_tolerant": s6["score"],
     }

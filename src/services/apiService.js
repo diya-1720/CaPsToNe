@@ -9,7 +9,9 @@ import { formatISTDateTime, formatISTTime } from '../utils/timeFormat';
 const STORAGE_KEYS = {
   TOKEN: 'awen_session_token',
   USER: 'awen_user_session',
-  READINGS_CACHE: 'awen_readings_cache'
+  READINGS_CACHE: 'awen_readings_cache',
+  CARE_SCHEDULES: 'awen_care_schedules_cache',
+  CARE_LOGS: 'awen_care_logs_cache'
 };
 
 const getApiBaseUrl = () => {
@@ -17,7 +19,8 @@ const getApiBaseUrl = () => {
   if (envUrl && envUrl.trim() !== '') {
     return envUrl.trim().replace(/\/+$/, '');
   }
-  return 'http://localhost:8000';
+  const host = typeof window !== 'undefined' && window.location?.hostname ? window.location.hostname : '127.0.0.1';
+  return `http://${host}:8000`;
 };
 
 export class ApiService {
@@ -81,22 +84,32 @@ export class ApiService {
    * Restore and verify active session from SQLite Backend
    */
   async restoreSession() {
-    let session = await this.getActiveSession();
-    if (!session) {
-      let isExplicitLogout = false;
-      try {
-        isExplicitLogout = localStorage.getItem('awen_explicit_logout') === 'true';
-      } catch (e) {}
-
-      if (!isExplicitLogout) {
-        try {
-          session = await this.login('singhdiya1720@gmail.com', 'password123');
-        } catch (e) {
-          console.warn("Auto-login initial notice:", e.message);
-        }
-      }
+    if (this._restorePromise) {
+      return this._restorePromise;
     }
-    return session;
+    this._restorePromise = (async () => {
+      try {
+        let session = await this.getActiveSession();
+        if (!session) {
+          let isExplicitLogout = false;
+          try {
+            isExplicitLogout = localStorage.getItem('awen_explicit_logout') === 'true';
+          } catch {}
+
+          if (!isExplicitLogout) {
+            try {
+              session = await this.login('singhdiya1720@gmail.com', 'password123');
+            } catch (e) {
+              console.warn("Auto-login initial notice:", e.message);
+            }
+          }
+        }
+        return session;
+      } finally {
+        this._restorePromise = null;
+      }
+    })();
+    return this._restorePromise;
   }
 
   /**
@@ -579,6 +592,11 @@ export class ApiService {
             contributingSignals: data.stress_indicator.contributing_signals || [],
             isExertionFiltered: Boolean(data.stress_indicator.is_exertion_filtered),
             mlModel: data.stress_indicator.ml_model || null,
+            contextAdjustment: data.stress_indicator.context_adjustment ? {
+              offsetBpm: data.stress_indicator.context_adjustment.offset_bpm ?? 0,
+              reason: data.stress_indicator.context_adjustment.reason || '',
+              effectiveRestingHr: data.stress_indicator.context_adjustment.effective_resting_hr ?? null
+            } : null,
             baselineComparison: data.stress_indicator.baseline_comparison ? {
               restingHr: data.stress_indicator.baseline_comparison.resting_hr,
               currentHr: data.stress_indicator.baseline_comparison.current_hr,
@@ -609,10 +627,11 @@ export class ApiService {
   /**
    * Conversational AI Companion via /api/chat
    */
-  async sendChatMessage(message, context = null, history = null) {
+  async sendChatMessage(message, context = null, history = null, sessionId = null) {
     const payload = { message };
     if (context) payload.context = context;
     if (history && Array.isArray(history)) payload.history = history;
+    if (sessionId) payload.session_id = sessionId;
 
     const res = await fetch(`${getApiBaseUrl()}/api/chat`, {
       method: 'POST',
@@ -623,6 +642,73 @@ export class ApiService {
       throw new Error("Failed to send message to AI companion.");
     }
     return await res.json();
+  }
+
+  async getChatSessions() {
+    if (!this.token) return { sessions: [], memory_notes: [] };
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/chat/sessions`, {
+        headers: this.getHeaders()
+      });
+      if (res.ok) return await res.json();
+    } catch {}
+    return { sessions: [], memory_notes: [] };
+  }
+
+  async createChatSession(title = 'New Chat', topic = 'general') {
+    if (!this.token) return null;
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/chat/sessions`, {
+        method: 'POST',
+        headers: this.getHeaders(),
+        body: JSON.stringify({ title, topic })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        return data.session || null;
+      }
+    } catch {}
+    return null;
+  }
+
+  async getChatSessionMessages(sessionId) {
+    if (!this.token || !sessionId) return [];
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`, {
+        headers: this.getHeaders()
+      });
+      if (res.ok) {
+        const data = await res.json();
+        return data.messages || [];
+      }
+    } catch {}
+    return [];
+  }
+
+  async deleteChatSession(sessionId) {
+    if (!this.token || !sessionId) return false;
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/chat/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE',
+        headers: this.getHeaders()
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async deleteMemoryNote(noteId) {
+    if (!this.token || !noteId) return false;
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/chat/memory/${encodeURIComponent(noteId)}`, {
+        method: 'DELETE',
+        headers: this.getHeaders()
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -724,6 +810,224 @@ export class ApiService {
       console.warn("Backend unavailable for saving reading, persisted to local cache:", e.message);
       return payload;
     }
+  }
+
+  // ----------------- Care & Routine Schedules + Logs + Physiology Correlations -----------------
+
+  _getCareCache(key, fallback = []) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  _setCareCache(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {}
+  }
+
+  async getCareSchedules() {
+    if (!this.token) {
+      return this._getCareCache(STORAGE_KEYS.CARE_SCHEDULES, []);
+    }
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/care/schedules`, {
+        headers: this.getHeaders()
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const list = data.schedules || [];
+        this._setCareCache(STORAGE_KEYS.CARE_SCHEDULES, list);
+        return list;
+      }
+    } catch (e) {
+      console.warn('Could not load care schedules:', e.message);
+    }
+    return this._getCareCache(STORAGE_KEYS.CARE_SCHEDULES, []);
+  }
+
+  async createCareSchedule(payload) {
+    if (!this.token) {
+      const localItem = {
+        id: `care_local_${Date.now()}`,
+        enabled: true,
+        repeat_daily: payload.repeat_daily ?? true,
+        alert_mode: payload.alert_mode || 'both',
+        motion_smart_snooze: payload.motion_smart_snooze ?? true,
+        created_at: new Date().toISOString(),
+        ...payload
+      };
+      const existing = this._getCareCache(STORAGE_KEYS.CARE_SCHEDULES, []);
+      const next = [...existing, localItem].sort((a, b) => (a.schedule_time || '').localeCompare(b.schedule_time || ''));
+      this._setCareCache(STORAGE_KEYS.CARE_SCHEDULES, next);
+      return localItem;
+    }
+    const res = await fetch(`${getApiBaseUrl()}/api/care/schedules`, {
+      method: 'POST',
+      headers: this.getHeaders(),
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || 'Could not save routine schedule.');
+    }
+    const data = await res.json();
+    const existing = this._getCareCache(STORAGE_KEYS.CARE_SCHEDULES, []);
+    this._setCareCache(STORAGE_KEYS.CARE_SCHEDULES, [...existing, data.schedule]);
+    return data.schedule;
+  }
+
+  async updateCareSchedule(scheduleId, updates) {
+    if (!this.token) {
+      const existing = this._getCareCache(STORAGE_KEYS.CARE_SCHEDULES, []);
+      const next = existing.map(s => s.id === scheduleId ? { ...s, ...updates } : s);
+      this._setCareCache(STORAGE_KEYS.CARE_SCHEDULES, next);
+      return next.find(s => s.id === scheduleId) || null;
+    }
+    const res = await fetch(`${getApiBaseUrl()}/api/care/schedules/${encodeURIComponent(scheduleId)}`, {
+      method: 'PATCH',
+      headers: this.getHeaders(),
+      body: JSON.stringify(updates)
+    });
+    if (!res.ok) {
+      throw new Error('Could not update routine schedule.');
+    }
+    const data = await res.json();
+    return data.schedule;
+  }
+
+  async deleteCareSchedule(scheduleId) {
+    const existing = this._getCareCache(STORAGE_KEYS.CARE_SCHEDULES, []);
+    this._setCareCache(STORAGE_KEYS.CARE_SCHEDULES, existing.filter(s => s.id !== scheduleId));
+    if (!this.token) return true;
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/care/schedules/${encodeURIComponent(scheduleId)}`, {
+        method: 'DELETE',
+        headers: this.getHeaders()
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async logCareAction(payload) {
+    const fallbackItem = {
+      id: `clog_local_${Date.now()}`,
+      created_at: new Date().toISOString(),
+      created_at_ist: formatISTDateTime(new Date()),
+      ...payload
+    };
+    const cachedLogs = this._getCareCache(STORAGE_KEYS.CARE_LOGS, []);
+
+    if (!this.token) {
+      const next = [fallbackItem, ...cachedLogs].slice(0, 60);
+      this._setCareCache(STORAGE_KEYS.CARE_LOGS, next);
+      return fallbackItem;
+    }
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/care/logs`, {
+        method: 'POST',
+        headers: this.getHeaders(),
+        body: JSON.stringify(payload)
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const next = [data.log, ...cachedLogs].slice(0, 60);
+        this._setCareCache(STORAGE_KEYS.CARE_LOGS, next);
+        return data.log;
+      }
+    } catch (e) {
+      console.warn('Could not persist care log to backend:', e.message);
+    }
+    const next = [fallbackItem, ...cachedLogs].slice(0, 60);
+    this._setCareCache(STORAGE_KEYS.CARE_LOGS, next);
+    return fallbackItem;
+  }
+
+  async getCareLogs(limit = 40) {
+    if (!this.token) {
+      return this._getCareCache(STORAGE_KEYS.CARE_LOGS, []);
+    }
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/care/logs?limit=${limit}`, {
+        headers: this.getHeaders()
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const logs = data.logs || [];
+        this._setCareCache(STORAGE_KEYS.CARE_LOGS, logs);
+        return logs;
+      }
+    } catch (e) {
+      console.warn('Could not load care logs:', e.message);
+    }
+    return this._getCareCache(STORAGE_KEYS.CARE_LOGS, []);
+  }
+
+  async getCareInsights() {
+    if (!this.token) return { baseline_hr: 72, insights: [] };
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/care/insights`, {
+        headers: this.getHeaders()
+      });
+      if (res.ok) return await res.json();
+    } catch {}
+    return { baseline_hr: 72, insights: [] };
+  }
+
+  async getFamilySettings() {
+    if (!this.token) return { settings: { enabled: false, caregiver_name: '', telegram_bot_token: '', telegram_chat_id: '', share_code: '' }, escalations: [] };
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/care/family-settings`, {
+        headers: this.getHeaders()
+      });
+      if (res.ok) return await res.json();
+    } catch {}
+    return { settings: { enabled: false, caregiver_name: '', telegram_bot_token: '', telegram_chat_id: '', share_code: '' }, escalations: [] };
+  }
+
+  async saveFamilySettings(payload) {
+    if (!this.token) {
+      throw new Error('Please sign in to save Family Safety Net settings.');
+    }
+    const res = await fetch(`${getApiBaseUrl()}/api/care/family-settings`, {
+      method: 'PUT',
+      headers: this.getHeaders(),
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || 'Could not save Family Safety Net settings.');
+    }
+    return await res.json();
+  }
+
+  async dispatchCareEscalation(payload) {
+    if (!this.token) return { escalated: false, detail: 'Sign in required' };
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/care/escalate`, {
+        method: 'POST',
+        headers: this.getHeaders(),
+        body: JSON.stringify(payload)
+      });
+      if (res.ok) return await res.json();
+    } catch (e) {
+      console.warn('Could not dispatch care escalation:', e.message);
+    }
+    return { escalated: false };
+  }
+
+  async getFamilyPublicSummary(shareCode) {
+    if (!shareCode) return null;
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/family/${encodeURIComponent(shareCode)}`);
+      if (res.ok) return await res.json();
+    } catch {}
+    return null;
   }
 }
 

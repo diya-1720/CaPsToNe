@@ -68,9 +68,10 @@ export const AuthModal = ({ isOpen, onClose, onAuthSuccess }) => {
 
           <button 
             onClick={onClose} 
-            className="p-1.5 border-2 border-[var(--border-strong)] bg-[var(--surface-secondary)] hover:bg-[var(--surface-tertiary)] shadow-[2px_2px_0px_#111] transition-colors"
+            aria-label="Close sign-in modal"
+            className="p-1.5 border-2 border-[var(--border-strong)] bg-[var(--surface-secondary)] text-[var(--text-primary)] hover:bg-[var(--surface-tertiary)] shadow-[2px_2px_0px_#111] transition-colors"
           >
-            <X className="w-4 h-4" />
+            <X className="w-4 h-4 text-[var(--text-primary)]" />
           </button>
         </div>
 
@@ -87,12 +88,14 @@ export const AuthModal = ({ isOpen, onClose, onAuthSuccess }) => {
           {isSignUp && (
             <>
               <div className="space-y-1">
-                <label className="text-[11px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)]">
+                <label htmlFor="auth-name" className="text-[11px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)]">
                   Full Name *
                 </label>
                 <div className="relative">
                   <User className="w-4 h-4 text-[var(--text-muted)] absolute left-3 top-3" />
                   <input
+                    id="auth-name"
+                    name="name"
                     type="text"
                     required
                     value={name}
@@ -105,12 +108,14 @@ export const AuthModal = ({ isOpen, onClose, onAuthSuccess }) => {
 
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="text-[11px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)]">
+                  <label htmlFor="auth-age" className="text-[11px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)]">
                     Age
                   </label>
                   <div className="relative">
                     <Hash className="w-4 h-4 text-[var(--text-muted)] absolute left-3 top-3" />
                     <input
+                      id="auth-age"
+                      name="age"
                       type="number"
                       min="1"
                       max="125"
@@ -123,10 +128,12 @@ export const AuthModal = ({ isOpen, onClose, onAuthSuccess }) => {
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-[11px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)]">
+                  <label htmlFor="auth-gender" className="text-[11px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)]">
                     Gender
                   </label>
                   <select
+                    id="auth-gender"
+                    name="gender"
                     value={gender}
                     onChange={(e) => setGender(e.target.value)}
                     className="w-full px-3 py-2 border-2 border-[var(--border-strong)] bg-[var(--surface-secondary)] text-xs text-[var(--text-primary)] focus:outline-none focus:bg-[var(--surface-primary)] font-medium"
@@ -140,12 +147,14 @@ export const AuthModal = ({ isOpen, onClose, onAuthSuccess }) => {
               </div>
 
               <div className="space-y-1">
-                <label className="text-[11px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)]">
+                <label htmlFor="auth-phone" className="text-[11px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)]">
                   Phone (Optional)
                 </label>
                 <div className="relative">
                   <Phone className="w-4 h-4 text-[var(--text-muted)] absolute left-3 top-3" />
                   <input
+                    id="auth-phone"
+                    name="phone"
                     type="tel"
                     value={phone}
                     onChange={(e) => setPhone(e.target.value)}
@@ -158,13 +167,16 @@ export const AuthModal = ({ isOpen, onClose, onAuthSuccess }) => {
           )}
 
           <div className="space-y-1">
-            <label className="text-[11px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)]">
+            <label htmlFor="auth-email" className="text-[11px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)]">
               Email Address *
             </label>
             <div className="relative">
               <Mail className="w-4 h-4 text-[var(--text-muted)] absolute left-3 top-3" />
               <input
+                id="auth-email"
+                name="email"
                 type="email"
+                autoComplete="email"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -175,13 +187,16 @@ export const AuthModal = ({ isOpen, onClose, onAuthSuccess }) => {
           </div>
 
           <div className="space-y-1">
-            <label className="text-[11px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)]">
+            <label htmlFor="auth-password" className="text-[11px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)]">
               Password * {isSignUp && <span className="text-[10px] font-normal lowercase">(min. 6 chars)</span>}
             </label>
             <div className="relative">
               <Lock className="w-4 h-4 text-[var(--text-muted)] absolute left-3 top-3" />
               <input
+                id="auth-password"
+                name="password"
                 type="password"
+                autoComplete={isSignUp ? 'new-password' : 'current-password'}
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}

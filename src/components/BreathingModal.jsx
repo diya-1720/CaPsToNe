@@ -1,12 +1,33 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { X, RefreshCw, Sparkles, CheckCircle2, Play, Pause } from 'lucide-react';
 import { AwenEntity } from './AwenEntity';
 
-export const BreathingModal = ({ isOpen, onClose }) => {
+export const BreathingModal = ({ isOpen, onClose, currentHr = null, onCompleteSession }) => {
   const [phase, setPhase] = useState("Inhale"); // Inhale (4s), Hold (7s), Exhale (8s)
   const [timer, setTimer] = useState(4);
   const [isActive, setIsActive] = useState(true);
   const [cyclesCompleted, setCyclesCompleted] = useState(0);
+  const [sessionLogged, setSessionLogged] = useState(false);
+  const startHrRef = useRef(null);
+  const hasLoggedRef = useRef(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setPhase("Inhale");
+      setTimer(4);
+      setIsActive(true);
+      setCyclesCompleted(0);
+      setSessionLogged(false);
+      hasLoggedRef.current = false;
+      startHrRef.current = currentHr != null ? Number(currentHr) : null;
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (isOpen && currentHr != null && startHrRef.current === null) {
+      startHrRef.current = Number(currentHr);
+    }
+  }, [isOpen, currentHr]);
 
   useEffect(() => {
     if (!isOpen || !isActive) return;
@@ -24,14 +45,36 @@ export const BreathingModal = ({ isOpen, onClose }) => {
           return 8;
         } else {
           setPhase("Inhale");
-          setCyclesCompleted((c) => c + 1);
+          setCyclesCompleted((c) => {
+            const nextCount = c + 1;
+            if (!hasLoggedRef.current && nextCount >= 1) {
+              hasLoggedRef.current = true;
+              setSessionLogged(true);
+              onCompleteSession?.({
+                preHr: startHrRef.current,
+                cyclesCompleted: nextCount
+              });
+            }
+            return nextCount;
+          });
           return 4;
         }
       });
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [isOpen, isActive, phase]);
+  }, [isOpen, isActive, phase, onCompleteSession]);
+
+  const handleFinish = () => {
+    if (!hasLoggedRef.current) {
+      hasLoggedRef.current = true;
+      onCompleteSession?.({
+        preHr: startHrRef.current,
+        cyclesCompleted
+      });
+    }
+    onClose();
+  };
 
   if (!isOpen) return null;
 
@@ -42,6 +85,7 @@ export const BreathingModal = ({ isOpen, onClose }) => {
         {/* Close Button */}
         <button
           onClick={onClose}
+          aria-label="Close breathing exercise"
           className="absolute top-5 right-5 p-2 border border-[var(--border-strong)] hover:bg-[var(--surface-secondary)] shadow-[2px_2px_0px_#111] transition-colors"
         >
           <X className="w-5 h-5 text-[var(--text-primary)]" />
@@ -89,6 +133,18 @@ export const BreathingModal = ({ isOpen, onClose }) => {
           </div>
         </div>
 
+        {/* Closed-Loop Before/After Tracking Pill */}
+        {(startHrRef.current != null || sessionLogged) && (
+          <div className="w-full p-2.5 border border-[var(--border-strong)] bg-[var(--accent-green-bg)] text-xs font-medium text-[var(--text-primary)] flex items-center justify-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-[var(--accent-green-dark)] shrink-0" />
+            <span>
+              {sessionLogged
+                ? `Recovery baseline logged${startHrRef.current != null ? ` (Start: ${Math.round(startHrRef.current)} BPM)` : ''} — wear AWEN afterwards to see Before → After change in Care Insights.`
+                : `Starting Pulse: ${Math.round(startHrRef.current)} BPM — finish 1+ cycle to track your Before → After settlement.`}
+            </span>
+          </div>
+        )}
+
         {/* Play/Pause Control */}
         <div className="flex items-center justify-center gap-3 pt-4 w-full border-t-2 border-[var(--border-strong)]">
           <button
@@ -100,7 +156,7 @@ export const BreathingModal = ({ isOpen, onClose }) => {
           </button>
           
           <button
-            onClick={onClose}
+            onClick={handleFinish}
             className="px-5 py-2.5 bg-[var(--surface-secondary)] hover:bg-[var(--surface-tertiary)] font-bold uppercase tracking-wide text-xs border-2 border-[var(--border-strong)] shadow-[2px_2px_0px_#111] transition-colors"
           >
             Done

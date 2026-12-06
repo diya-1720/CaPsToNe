@@ -23,6 +23,7 @@ export const AbnormalReadingPopup = ({
   baselineData,
   onOpenTalk,
   onOpenBreathing,
+  onOpenRecoveryHub,
   onNavigate
 }) => {
   const [activeAlert, setActiveAlert] = useState(null);
@@ -342,7 +343,19 @@ export const AbnormalReadingPopup = ({
           </div>
 
           <div className="flex items-center justify-between flex-wrap gap-2 pt-1 text-[11px]">
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              {onOpenRecoveryHub && (
+                <button
+                  onClick={() => {
+                    handleDismiss();
+                    onOpenRecoveryHub();
+                  }}
+                  className="font-bold uppercase tracking-wider px-3 py-1.5 bg-[var(--accent-green)] text-[#111] hover:bg-[#26d466] border-2 border-[var(--border-strong)] shadow-[2px_2px_0px_#111] flex items-center gap-1"
+                >
+                  <Wind className="w-3.5 h-3.5" />
+                  <span>Open Recovery Hub →</span>
+                </button>
+              )}
               {onOpenBreathing && (
                 <button
                   onClick={() => {
@@ -352,7 +365,7 @@ export const AbnormalReadingPopup = ({
                   className="font-bold uppercase tracking-wider px-2.5 py-1 bg-[var(--text-primary)] text-white hover:bg-[var(--accent-green-dark)] border border-[var(--border-strong)] shadow-[2px_2px_0px_#111] flex items-center gap-1"
                 >
                   <Wind className="w-3.5 h-3.5" />
-                  <span>4-7-8 Breathing</span>
+                  <span>4-7-8 Breath</span>
                 </button>
               )}
 

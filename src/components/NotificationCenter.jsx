@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Bell, Check, Trash2, ChevronRight, Activity, Heart, ShieldCheck, Moon, X } from 'lucide-react';
 import { apiService } from '../services/apiService';
+import { formatISTDateTime } from '../utils/timeFormat';
 
 export const NotificationCenter = ({ isOpen, onClose, onNavigate }) => {
   const [notifications, setNotifications] = useState([]);
@@ -19,7 +20,7 @@ export const NotificationCenter = ({ isOpen, onClose, onNavigate }) => {
             id: o.id,
             title: o.type ? `${o.type.replace('_', ' ').toUpperCase()}` : (o.confidence_tier ? `${o.confidence_tier.toUpperCase()} Observation` : 'Observation Alert'),
             desc: o.message || o.observation_text || 'Physiological observation event.',
-            time: o.created_at ? new Date(o.created_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : 'Recent',
+            time: o.created_at ? formatISTDateTime(o.created_at, false) : 'Recent',
             icon: o.severity === 'watchful' ? Heart : ShieldCheck,
             unread: true,
             tab: 'insights'
@@ -83,8 +84,8 @@ export const NotificationCenter = ({ isOpen, onClose, onNavigate }) => {
               Clear
             </button>
           )}
-          <button onClick={onClose} className="p-1 hover:bg-[var(--surface-tertiary)] ml-1">
-            <X className="w-3.5 h-3.5" />
+          <button onClick={onClose} aria-label="Close notifications" className="p-1 text-[var(--text-primary)] hover:bg-[var(--surface-tertiary)] ml-1">
+            <X className="w-3.5 h-3.5 text-[var(--text-primary)]" />
           </button>
         </div>
       </div>

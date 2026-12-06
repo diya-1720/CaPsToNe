@@ -58,6 +58,7 @@ export const HomeScreen = ({
   const [alerts, setAlerts] = useState([]);
   const [isConnectingSerial, setIsConnectingSerial] = useState(false);
   const [serialError, setSerialError] = useState(null);
+  const activeNodeIp = String(telemetry?.ip || telemetryStream?.esp32BaseUrl || '10.140.154.254').replace(/^https?:\/\//, '');
 
   const handleConnectHardware = async () => {
     if (!telemetryStream) return;
@@ -382,7 +383,7 @@ export const HomeScreen = ({
         ctx.fillText('ESP32 OFFLINE · NO SENSOR SIGNAL', width / 2, height / 2 - 12);
         ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
         ctx.font = '10px monospace';
-        ctx.fillText('CONNECT ESP32 (MAX30100 + MPU-6050 + LM35) AT 172.17.106.254', width / 2, height / 2 + 8);
+        ctx.fillText(`CONNECT ESP32 (MAX30100 + MPU-6050 + LM35) AT ${activeNodeIp}`, width / 2, height / 2 + 8);
       }
 
       animFrameRef.current = requestAnimationFrame(render);
@@ -390,7 +391,7 @@ export const HomeScreen = ({
 
     animFrameRef.current = requestAnimationFrame(render);
     return () => cancelAnimationFrame(animFrameRef.current);
-  }, [isConnected, fingerDetected, liveHr]);
+  }, [isConnected, fingerDetected, liveHr, activeNodeIp]);
 
   return (
     <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-24 lg:pb-12 space-y-6 animate-fadeIn text-left">
@@ -677,16 +678,16 @@ export const HomeScreen = ({
                 No abnormal events detected. All telemetry aligns with baseline corridors.
               </div>
             ) : (
-              <div className="space-y-2 max-h-48 overflow-y-auto">
+              <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
                 {alerts.map((al, idx) => (
                   <div key={al.id || idx} className="p-2.5 border border-amber-300 bg-amber-50/60 text-left space-y-0.5 text-xs">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="font-bold text-amber-900 uppercase text-[10px] font-mono">{al.type || 'Watchful'}</span>
-                      <span className="text-[9px] font-mono text-[var(--text-muted)]">
-                        {al.created_at ? new Date(al.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Recent'}
+                      <span className="text-[9px] font-mono text-[var(--text-muted)] shrink-0">
+                        {al.created_at ? formatISTTime(al.created_at, false) : 'Recent'}
                       </span>
                     </div>
-                    <p className="text-[11px] text-amber-950 font-medium leading-tight">{al.message}</p>
+                    <p className="text-[11px] text-amber-950 font-medium leading-snug">{al.message}</p>
                   </div>
                 ))}
               </div>
@@ -747,7 +748,13 @@ export const HomeScreen = ({
                     {liveSpo2 ? liveSpo2 : '--'}{' '}
                     <span className="text-xs text-[var(--text-secondary)] font-normal font-sans">%</span>
                   </span>
-                  <span className="text-[10px] font-bold text-[var(--accent-green-dark)] uppercase block truncate">
+                  <span className={`text-[10px] font-bold uppercase block truncate ${
+                    !isConnected
+                      ? 'text-[var(--text-secondary)]'
+                      : !fingerDetected
+                        ? 'text-amber-600 animate-pulse'
+                        : 'text-[var(--accent-green-dark)]'
+                  }`}>
                     {!isConnected ? 'Disconnected' : !fingerDetected ? 'Awaiting Pulse' : 'Optimal'}
                   </span>
                 </div>
@@ -969,7 +976,7 @@ export const HomeScreen = ({
                 {/* 4. Active Buzzer */}
                 <div className="p-2 border border-[var(--border-strong)] bg-[var(--surface-secondary)] space-y-0.5">
                   <span className="text-[9px] text-[var(--text-muted)] font-bold uppercase block">Active Buzzer</span>
-                  <span className={`text-xs font-bold block truncate ${telemetry?.abnormal ? 'text-red-600 animate-pulse' : 'text-[var(--text-primary)]'}`}>
+                  <span className={`text-xs font-bold block leading-tight ${telemetry?.abnormal ? 'text-red-600 animate-pulse' : 'text-[var(--text-primary)]'}`}>
                     {telemetry?.abnormal ? '⚡ Triggered' : 'Normal (Quiet)'}
                   </span>
                   <span className="text-[9px] text-[var(--text-secondary)] block truncate">
@@ -984,7 +991,7 @@ export const HomeScreen = ({
                     {isConnected ? 'Online' : 'Offline'}
                   </span>
                   <span className="text-[9px] text-[var(--text-secondary)] block truncate">
-                    {telemetry?.ip || '172.17.106.254'}
+                    {activeNodeIp}
                   </span>
                 </div>
               </div>
@@ -1072,7 +1079,7 @@ export const HomeScreen = ({
             </div>
 
             <div className="pt-1 flex items-center justify-between border-t border-[var(--border-light)] text-[10px] font-mono">
-              <span className="text-[var(--text-muted)]">Encrypted Private LAN (172.17.106.254)</span>
+              <span className="text-[var(--text-muted)]">Encrypted Private LAN ({activeNodeIp})</span>
               <button
                 onClick={() => {
                   if (onOpenPrivacyModal) onOpenPrivacyModal();

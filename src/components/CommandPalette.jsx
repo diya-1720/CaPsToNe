@@ -10,12 +10,12 @@ import {
   Settings as SettingsIcon, 
   User, 
   Cpu, 
-  Moon, 
   ArrowRight, 
-  X,
   Sparkles,
   Shield,
-  Info
+  Info,
+  Pill,
+  Wind
 } from 'lucide-react';
 
 export const CommandPalette = ({ 
@@ -25,7 +25,9 @@ export const CommandPalette = ({
   onOpenHardware, 
   onOpenReport,
   onOpenPrivacy,
-  onOpenBreathing
+  onOpenBreathing,
+  onOpenCareSchedule,
+  onOpenRecoveryHub
 }) => {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -42,8 +44,10 @@ export const CommandPalette = ({
     { id: 'about', label: 'About Page: Hardware Architecture & Privacy', category: 'Navigation', icon: Info, action: () => onNavigate('settings-about') },
     { id: 'you', label: 'Go to Profile & Baseline (YouScreen)', category: 'Navigation', icon: User, action: () => onNavigate('you') },
     // Actions
-    { id: 'breathing', label: 'Start 4-7-8 Guided Breathing Activity', category: 'Live Actions', icon: Sparkles, action: () => { onClose(); onOpenBreathing && onOpenBreathing(); } },
-    { id: 'privacy', label: 'Read Privacy & Data Sovereignty Note (Local Guarantee)', category: 'Live Actions', icon: Shield, action: () => { onClose(); onOpenPrivacy && onOpenPrivacy(); } },
+    { id: 'recovery-hub', label: 'Open Calm Recovery Hub (Exercises, Triggers & Chat)', category: 'Live Actions', icon: Wind, action: () => { onClose(); onOpenRecoveryHub?.(); } },
+    { id: 'care-schedule', label: 'Open Care & Medicine Schedule', category: 'Live Actions', icon: Pill, action: () => { onClose(); onOpenCareSchedule?.(); } },
+    { id: 'breathing', label: 'Start 4-7-8 Guided Breathing Activity', category: 'Live Actions', icon: Sparkles, action: () => { onClose(); onOpenBreathing?.(); } },
+    { id: 'privacy', label: 'Read Privacy & Data Sovereignty Note (Local Guarantee)', category: 'Live Actions', icon: Shield, action: () => { onClose(); onOpenPrivacy?.(); } },
     { id: 'report', label: 'Generate Clinical Health Report (PDF/JSON)', category: 'Live Actions', icon: FileText, action: () => { onClose(); onOpenReport(); } },
     { id: 'hardware', label: 'ESP32 Hardware & Web Serial Controls', category: 'Live Actions', icon: Cpu, action: () => { onClose(); onOpenHardware(); } },
     { id: 'hardware-info', label: 'Hardware Sensing Suite (ESP32, MAX30102, IMU, LM35)', category: 'Hardware', icon: Cpu, action: () => onNavigate('settings-about') },

@@ -17,11 +17,14 @@ import { IoTConfigModal } from './components/IoTConfigModal';
 import { AbnormalReadingPopup } from './components/AbnormalReadingPopup';
 import { PrivacyModal } from './components/PrivacyModal';
 import { BreathingModal } from './components/BreathingModal';
+import { CareScheduleModal } from './components/CareScheduleModal';
+import { CareReminderPopup } from './components/CareReminderPopup';
+import { RecoveryHubScreen } from './components/RecoveryHubScreen';
 
 import { 
   Home, Sun, Compass, BarChart3, Bot, FileText, Settings, User, 
   ArrowLeft, Search, Bell, Cpu, ShieldCheck, ChevronDown, LogOut, 
-  Sparkles, ExternalLink, Shield
+  Shield, Pill, Wind
 } from 'lucide-react';
 
 import { BaselineEngine, DEFAULT_BASELINE } from './services/baselineEngine';
@@ -46,9 +49,30 @@ export default function App() {
   const [isPrivacyModalOpen, setIsPrivacyModalOpen] = useState(false);
   const [isProfileDropdownOpen, setIsProfileDropdownOpen] = useState(false);
   const [isBreathingOpen, setIsBreathingOpen] = useState(false);
+  const [isCareModalOpen, setIsCareModalOpen] = useState(false);
+
+  // Care & Routine Scheduler States
+  const [careSchedules, setCareSchedules] = useState([]);
+  const [careLogs, setCareLogs] = useState([]);
+  const [careInsights, setCareInsights] = useState(null);
+  const [familySettings, setFamilySettings] = useState(null);
+  const [familyEscalations, setFamilyEscalations] = useState([]);
+  const [activeCareReminder, setActiveCareReminder] = useState(null);
+  const [careHwStatus, setCareHwStatus] = useState('');
+  const [isCareVoiceMuted, setIsCareVoiceMuted] = useState(() => {
+    try { return localStorage.getItem('awen_care_voice_muted') === 'true'; } catch { return false; }
+  });
 
   const baselineEngineRef = useRef(new BaselineEngine(DEFAULT_BASELINE));
   const telemetryStreamRef = useRef(null);
+  const telemetryRef = useRef(null);
+  const careSnoozedUntilRef = useRef({});
+  const careSnoozeCountRef = useRef({});
+  const careOpenedAtRef = useRef(null);
+  const careFiredKeyRef = useRef({});
+  const lastHwAckTimeRef = useRef(0);
+  const triggerCareAlertRef = useRef(null);
+  const handleCareTakenRef = useRef(null);
 
   // Initial telemetry: disconnected with null values (truthful hardware initial state)
   const [telemetry, setTelemetry] = useState({
@@ -75,6 +99,201 @@ export default function App() {
   const [userBaseline, setUserBaseline] = useState(null);
   const [backendStress, setBackendStress] = useState(null);
   const stableStressRef = useRef({ score: null, status: null, updatedAt: 0, evaluation: null });
+
+  telemetryRef.current = telemetry;
+
+  const refreshCareData = async () => {
+    const [scheds, logs, insights, famData] = await Promise.all([
+      apiService.getCareSchedules(),
+      apiService.getCareLogs(40),
+      apiService.getCareInsights(),
+      apiService.getFamilySettings()
+    ]);
+    setCareSchedules(Array.isArray(scheds) ? scheds : []);
+    setCareLogs(Array.isArray(logs) ? logs : []);
+    setCareInsights(insights || null);
+    setFamilySettings(famData?.settings || null);
+    setFamilyEscalations(Array.isArray(famData?.escalations) ? famData.escalations : []);
+  };
+
+  useEffect(() => {
+    refreshCareData();
+  }, [currentUser?.id]);
+
+  const playCareChimeAndVoice = (item) => {
+    if (isCareVoiceMuted) return;
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        if (ctx.state === 'suspended') ctx.resume();
+        const nowT = ctx.currentTime;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(523.25, nowT);
+        osc.frequency.setValueAtTime(659.25, nowT + 0.16);
+        gain.gain.setValueAtTime(0.07, nowT);
+        gain.gain.exponentialRampToValueAtTime(0.001, nowT + 0.45);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(nowT);
+        osc.stop(nowT + 0.48);
+      }
+    } catch {}
+
+    try {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+        const firstName = currentUser?.name?.split(' ')[0] || 'there';
+        const notePart = item?.dose_note ? ` — ${item.dose_note}` : '';
+        const text = `Hi ${firstName}, gentle reminder for your routine: ${item.title}${notePart}.`;
+        const utter = new SpeechSynthesisUtterance(text);
+        utter.rate = 0.94;
+        utter.pitch = 1.0;
+        utter.volume = 0.9;
+        window.speechSynthesis.speak(utter);
+      }
+    } catch {}
+  };
+
+  const triggerCareAlert = async (item, { bypassMotion = false } = {}) => {
+    if (!item) return;
+    if (!bypassMotion && item.motion_smart_snooze && telemetryRef.current?.isMoving) {
+      // Defer 2 minutes while user is walking/running cleanly
+      careSnoozedUntilRef.current[item.id] = { until: Date.now() + 120000, item };
+      return;
+    }
+
+    setActiveCareReminder(item);
+    careOpenedAtRef.current = { id: item.id, openedAt: Date.now(), item, escalated: false };
+    setCareHwStatus(item.alert_mode === 'voice' ? 'Calm Voice & Popup active.' : 'Signaling ESP32 buzzer & OLED...');
+
+    if (item.alert_mode !== 'esp32') {
+      playCareChimeAndVoice(item);
+    }
+
+    if (item.alert_mode !== 'voice' && telemetryStreamRef.current) {
+      const hwRes = await telemetryStreamRef.current.sendHardwareReminder(item.title, item.dose_note);
+      if (hwRes?.dispatched || hwRes?.sentViaSerial) {
+        setCareHwStatus('ESP32 Beep & OLED active — press BOOT (GPIO 0) to confirm.');
+      } else {
+        setCareHwStatus('Calm Voice & Popup active (ESP32 not reachable right now).');
+      }
+    }
+  };
+
+  const handleCareTaken = async (item, customNote = '') => {
+    if (!item) return;
+    delete careSnoozedUntilRef.current[item.id];
+    delete careSnoozeCountRef.current[item.id];
+    careOpenedAtRef.current = null;
+    const currentHr = telemetryRef.current?.heartRate ?? null;
+    await apiService.logCareAction({
+      schedule_id: item.id === 'demo_preview' ? null : item.id,
+      title: item.title,
+      status: 'taken',
+      scheduled_for: item.schedule_time || '',
+      note: customNote || item.dose_note || '',
+      hr_at_action: currentHr
+    });
+    if (item.repeat_daily === false && item.id !== 'demo_preview') {
+      await apiService.updateCareSchedule(item.id, { enabled: false }).catch(() => {});
+    }
+    setActiveCareReminder(null);
+    await refreshCareData();
+  };
+
+  const handleCareSnooze = async (item) => {
+    if (!item) return;
+    careOpenedAtRef.current = null;
+    const nextSnoozeCount = (careSnoozeCountRef.current[item.id] || 0) + 1;
+    careSnoozeCountRef.current[item.id] = nextSnoozeCount;
+    careSnoozedUntilRef.current[item.id] = { until: Date.now() + 10 * 60 * 1000, item };
+    await apiService.logCareAction({
+      schedule_id: item.id === 'demo_preview' ? null : item.id,
+      title: item.title,
+      status: 'snoozed',
+      scheduled_for: item.schedule_time || '',
+      note: `Snoozed 10 minutes (#${nextSnoozeCount})`,
+      hr_at_action: telemetryRef.current?.heartRate ?? null
+    });
+
+    if (item.priority === 'high' && nextSnoozeCount >= 3) {
+      await apiService.dispatchCareEscalation({
+        schedule_id: item.id === 'demo_preview' ? null : item.id,
+        title: item.title,
+        reason: `Routine snoozed ${nextSnoozeCount} times without confirmation`,
+        heart_rate: telemetryRef.current?.heartRate ?? null,
+        is_moving: Boolean(telemetryRef.current?.isMoving)
+      });
+    }
+    setActiveCareReminder(null);
+    await refreshCareData();
+  };
+
+  // Background 10-second scheduler matching local HH:MM + deferred snoozes + 20m unconfirmed timeout
+  triggerCareAlertRef.current = triggerCareAlert;
+  handleCareTakenRef.current = handleCareTaken;
+
+  useEffect(() => {
+    const checkSchedules = () => {
+      const now = new Date();
+      const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      const dateKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+
+      // 0. Check 20-minute unconfirmed timeout on active high-priority reminder
+      const openTrack = careOpenedAtRef.current;
+      if (openTrack && !openTrack.escalated && openTrack.item?.priority === 'high') {
+        if (Date.now() - openTrack.openedAt >= 20 * 60 * 1000) {
+          openTrack.escalated = true;
+          apiService.dispatchCareEscalation({
+            schedule_id: openTrack.item.id === 'demo_preview' ? null : openTrack.item.id,
+            title: openTrack.item.title,
+            reason: 'Unconfirmed for 20 minutes (no ESP32 BOOT / button response)',
+            heart_rate: telemetryRef.current?.heartRate ?? null,
+            is_moving: Boolean(telemetryRef.current?.isMoving)
+          }).then(() => refreshCareData()).catch(() => {});
+        }
+      }
+
+      // 1. Check deferred snoozes first
+      Object.entries(careSnoozedUntilRef.current).forEach(([id, entry]) => {
+        if (entry && Date.now() >= entry.until) {
+          delete careSnoozedUntilRef.current[id];
+          triggerCareAlertRef.current?.(entry.item, { bypassMotion: false });
+        }
+      });
+
+      // 2. Check enabled schedules matching current HH:MM
+      careSchedules.forEach((sched) => {
+        if (!sched.enabled) return;
+        if (sched.schedule_time !== hhmm) return;
+        const fireKey = `${sched.id}_${dateKey}_${hhmm}`;
+        if (careFiredKeyRef.current[fireKey]) return;
+        careFiredKeyRef.current[fireKey] = true;
+        triggerCareAlertRef.current?.(sched, { bypassMotion: false });
+      });
+    };
+
+    const interval = setInterval(checkSchedules, 10000);
+    return () => clearInterval(interval);
+  }, [careSchedules]);
+
+  // Listen for ESP32 GPIO 0 hardware acknowledgment button (care_ack: true)
+  useEffect(() => {
+    if (telemetry?.careAck && activeCareReminder && Date.now() - lastHwAckTimeRef.current > 5000) {
+      lastHwAckTimeRef.current = Date.now();
+      handleCareTakenRef.current?.(activeCareReminder, 'Confirmed via ESP32 hardware BOOT button');
+    }
+  }, [telemetry?.careAck, activeCareReminder]);
+
+  // Reset window scroll & close open notification popover on screen/auth changes
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    setIsNotificationOpen(false);
+    setIsProfileDropdownOpen(false);
+  }, [activeTab, settingsSubTab, currentUser?.id]);
 
   // Keyboard shortcut listener: Ctrl+K / Cmd+K for Command Palette
   useEffect(() => {
@@ -126,7 +345,7 @@ export default function App() {
             }
           }
         }
-      } catch (err) {
+      } catch {
         // silent catch
       }
     }
@@ -357,7 +576,12 @@ export default function App() {
   const handleLogout = async () => {
     await apiService.logout();
     setCurrentUser(null);
+    setCareSchedules([]);
+    setCareLogs([]);
+    setCareInsights(null);
+    setActiveCareReminder(null);
     setActiveTab('home');
+    window.scrollTo({ top: 0, behavior: 'instant' });
   };
 
   const handleAuthSuccess = (user) => {
@@ -422,6 +646,7 @@ export default function App() {
       case 'journey': return '03 / 7-Day Baseline Evolution';
       case 'insights': return '04 / Comparative Analytics & Dispersion';
       case 'talk': return '05 / AI Wellness Companion';
+      case 'recovery': return 'Calm / Recovery Hub';
       case 'settings': return '07 / System Preferences & Hardware';
       case 'you': return 'Profile / Personal Baseline Corridor';
       default: return 'AWEN Dashboard';
@@ -440,7 +665,7 @@ export default function App() {
       <aside className="hidden md:flex flex-col justify-between w-56 lg:w-60 shrink-0 border-r-2 border-[var(--border-strong)] bg-[var(--surface-primary)] h-screen sticky top-0 z-30 select-none">
         
         {/* Zone 1: Brand Nexus */}
-        <div className="p-4 lg:p-5 border-b-2 border-[var(--border-strong)] space-y-1">
+        <div className="px-4 py-3 border-b-2 border-[var(--border-strong)] space-y-0.5 shrink-0">
           <div className="flex items-center gap-2.5">
             <span className="text-lg text-[var(--accent-green-dark)] font-mono animate-pulse">✦</span>
             <span className="font-heading text-xl font-bold tracking-wider uppercase text-[var(--text-primary)]">
@@ -453,7 +678,7 @@ export default function App() {
         </div>
 
         {/* Zone 2: Navigation Stack (7 Editorial Buttons) */}
-        <nav className="flex-1 py-4 px-3 space-y-1.5 overflow-y-auto" aria-label="Desktop Navigation">
+        <nav className="flex-1 py-2.5 px-3 space-y-1 overflow-y-auto min-h-0" aria-label="Desktop Navigation">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeTab === item.id;
@@ -468,7 +693,7 @@ export default function App() {
                     setActiveTab(item.id);
                   }
                 }}
-                className={`w-full flex items-center justify-between px-3 py-2.5 text-xs font-bold transition-all border-2 ${
+                className={`w-full flex items-center justify-between px-3 py-2 text-xs font-bold transition-all border-2 ${
                   isActive
                     ? 'bg-[var(--text-primary)] text-[var(--bg-base)] border-[var(--border-strong)] shadow-[2px_2px_0px_#111]'
                     : 'bg-transparent border-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-secondary)] hover:text-[var(--text-primary)]'
@@ -490,7 +715,7 @@ export default function App() {
         </nav>
 
         {/* Zone 3: System Status & Philosophy Block */}
-        <div className="p-4 border-t-2 border-[var(--border-strong)] bg-[var(--surface-secondary)] space-y-2.5">
+        <div className="p-3 border-t-2 border-[var(--border-strong)] bg-[var(--surface-secondary)] space-y-2 shrink-0">
           <div className="space-y-1">
             <span className="text-[9px] font-mono uppercase tracking-wider text-[var(--text-secondary)] font-bold block">
               Confidence Tier
@@ -523,56 +748,94 @@ export default function App() {
       {/* ── MAIN VIEWPORT (Header + Content) ── */}
       <div className="flex-1 flex flex-col min-w-0 min-h-screen">
         
-        {/* ── TOP GLOBAL HEADER ROW ── */}
+        {/* ── TOP GLOBAL HEADER ROW (Adapts cleanly to active tab & viewport width) ── */}
         <header className="sticky top-0 z-40 w-full bg-[var(--bg-base)] border-b-2 border-[var(--border-strong)] pt-safe">
-          <div className="w-full px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3">
+          <div className="w-full px-3 sm:px-6 py-2.5 flex items-center justify-between gap-2 sm:gap-3">
             
-            {/* Left: Mobile Brand Pill & Screen Title */}
-            <div className="flex items-center gap-3 min-w-0">
+            {/* Left: Contextual Back / Mobile Brand + Tab-Adaptive Breadcrumb */}
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
               {activeTab === 'talk' ? (
                 <button
                   onClick={handleBackFromTalk}
-                  className="neo-btn px-2.5 py-1.5 text-xs flex items-center gap-1.5"
+                  className="neo-btn px-2.5 py-1.5 text-xs flex items-center gap-1.5 shrink-0"
                 >
                   <ArrowLeft className="w-4 h-4" />
                   <span className="hidden sm:inline">Back</span>
                 </button>
               ) : (
-                <div className="md:hidden flex items-center gap-2 px-2.5 py-1 bg-[var(--text-primary)] text-[var(--bg-base)] border-2 border-[var(--border-strong)] rounded-sm shadow-[2px_2px_0px_#111]">
+                <div className="md:hidden flex items-center gap-2 px-2.5 py-1 bg-[var(--text-primary)] text-[var(--bg-base)] border-2 border-[var(--border-strong)] rounded-sm shadow-[2px_2px_0px_#111] shrink-0">
                   <span className="text-xs font-mono text-[var(--accent-green)]">✦</span>
                   <span className="font-heading font-bold text-xs tracking-widest uppercase">AWEN</span>
                 </div>
               )}
 
-              {/* Breadcrumb Screen Title */}
-              <div className="hidden sm:flex items-center gap-2">
-                <span className="text-xs font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)]">
-                  {getScreenTitle()}
+              {/* Adaptive Tab Title Pill */}
+              <div className="hidden sm:flex items-center gap-2 min-w-0">
+                <span className="px-2 py-0.5 text-[10px] font-mono font-bold uppercase bg-[var(--surface-secondary)] border border-[var(--border-strong)] text-[var(--text-primary)] shrink-0">
+                  {activeTab === 'you' ? 'PROFILE' : activeTab.toUpperCase()}
+                </span>
+                <span className="text-xs font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)] truncate">
+                  {getScreenTitle().replace(/^[^/]+\/\s*/, '')}
                 </span>
               </div>
             </div>
 
-            {/* Center: Command Palette Capsule Button (Ctrl + K) */}
+            {/* Center: Responsive Command Palette Trigger (compact icon on narrow viewports, full bar on lg+) */}
             <button
               onClick={() => setIsCommandPaletteOpen(true)}
-              className="flex items-center gap-2 px-3 sm:px-4 py-1.5 bg-[var(--surface-primary)] hover:bg-[var(--surface-secondary)] border-2 border-[var(--border-strong)] shadow-[2px_2px_0px_#111] transition-all text-xs font-medium text-[var(--text-secondary)] max-w-xs sm:max-w-sm w-full mx-2"
+              className="hidden lg:flex items-center gap-2 px-3 py-1.5 bg-[var(--surface-primary)] hover:bg-[var(--surface-secondary)] border-2 border-[var(--border-strong)] shadow-[2px_2px_0px_#111] transition-all text-xs font-medium text-[var(--text-secondary)] w-48 xl:w-64 shrink-0"
               title="Search features or jump to tab (Ctrl + K)"
             >
               <Search className="w-3.5 h-3.5 text-[var(--text-primary)] shrink-0" />
-              <span className="truncate hidden sm:inline">Search features, vitals...</span>
-              <span className="truncate sm:hidden">Search...</span>
+              <span className="truncate">Search features...</span>
               <kbd className="ml-auto px-1.5 py-0.5 text-[9px] font-mono font-bold uppercase bg-[var(--surface-secondary)] border border-[var(--border-strong)] shadow-[1px_1px_0px_#111] shrink-0">
                 Ctrl K
               </kbd>
             </button>
+            <button
+              onClick={() => setIsCommandPaletteOpen(true)}
+              className="lg:hidden p-2 bg-[var(--surface-primary)] hover:bg-[var(--surface-secondary)] border-2 border-[var(--border-strong)] shadow-[2px_2px_0px_#111] transition-all shrink-0"
+              title="Search features or jump to tab (Ctrl + K)"
+              aria-label="Open Command Palette"
+            >
+              <Search className="w-4 h-4 text-[var(--text-primary)]" />
+            </button>
 
-            {/* Right: Hardware Status Pill, Notification Bell, User Profile Menu */}
-            <div className="flex items-center gap-2 shrink-0">
+            {/* Right: Contextual Tab Action + Hardware Status + Care + Notifications + Profile */}
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               
-              {/* Hardware Status Pill (prominent red when disconnected) */}
+              {/* Tab-Adaptive Quick Action: Recovery Hub shortcut (highlighted when stress >= 40) */}
+              {activeTab !== 'recovery' && (
+                <button
+                  onClick={() => setActiveTab('recovery')}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-bold uppercase border-2 border-[var(--border-strong)] shadow-[2px_2px_0px_#111] transition-all shrink-0 ${
+                    (evaluation?.stressIndicator?.score >= 40 || backendStress?.score >= 40)
+                      ? 'bg-amber-200 hover:bg-amber-300 text-amber-950'
+                      : 'bg-[var(--surface-secondary)] hover:bg-[var(--accent-green-bg)] text-[var(--text-primary)]'
+                  }`}
+                  title="Open Calm Recovery Hub (Guided Exercises & Context Check-in)"
+                >
+                  <Wind className="w-3.5 h-3.5 text-[var(--accent-green-dark)]" />
+                  <span className="hidden md:inline">Recovery</span>
+                </button>
+              )}
+
+              {/* Tab-Adaptive Quick Action: Show Report CTA on Journey/Insights */}
+              {(activeTab === 'journey' || activeTab === 'insights') && (
+                <button
+                  onClick={() => setIsReportModalOpen(true)}
+                  className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-bold uppercase bg-[var(--surface-secondary)] hover:bg-[var(--accent-green-bg)] text-[var(--text-primary)] border-2 border-[var(--border-strong)] shadow-[2px_2px_0px_#111] transition-all"
+                  title="Generate Wellness Report"
+                >
+                  <FileText className="w-3.5 h-3.5 text-[var(--accent-green-dark)]" />
+                  <span>Report</span>
+                </button>
+              )}
+
+              {/* Hardware Status Pill */}
               <button
                 onClick={() => setIsIoTModalOpen(true)}
-                className={`text-[10px] font-mono font-bold px-2 sm:px-2.5 py-1 border-2 rounded-sm shrink-0 inline-flex items-center gap-1.5 uppercase tracking-wider transition-all ${
+                className={`text-[10px] font-mono font-bold px-2 sm:px-2.5 py-1.5 border-2 rounded-sm shrink-0 inline-flex items-center gap-1.5 uppercase tracking-wider transition-all ${
                   telemetry.isHardware
                     ? 'bg-[var(--accent-green)] text-[var(--text-primary)] border-[var(--border-strong)]'
                     : 'bg-red-50 text-red-700 border-red-600 shadow-[1px_1px_0px_#dc2626] hover:bg-red-100'
@@ -580,8 +843,24 @@ export default function App() {
                 title="Click to pair ESP32 hardware via USB / Wi-Fi"
               >
                 <span className={`w-2 h-2 rounded-full shrink-0 ${telemetry.isHardware ? 'bg-black' : 'bg-red-600 animate-pulse'}`} />
-                <span className="hidden sm:inline">{telemetry.isHardware ? 'ESP32: Connected' : 'ESP32: Disconnected'}</span>
-                <span className="sm:hidden">{telemetry.isHardware ? 'ESP32' : 'No ESP32'}</span>
+                <span className="hidden xl:inline">{telemetry.isHardware ? 'ESP32: Connected' : 'ESP32: Disconnected'}</span>
+                <span className="xl:hidden">{telemetry.isHardware ? 'ESP32' : 'Offline'}</span>
+              </button>
+
+              {/* Care & Medicine Schedule Button */}
+              <button
+                onClick={() => setIsCareModalOpen(true)}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 neo-surface hover:bg-[var(--surface-secondary)] border-2 border-[var(--border-strong)] shadow-[2px_2px_0px_#111] transition-all relative"
+                title="Care & Medicine Reminders"
+                aria-label="Open Care and Medicine Reminders"
+              >
+                <Pill className="w-4 h-4 text-[var(--accent-green-dark)]" />
+                <span className="hidden md:inline text-[11px] font-bold text-[var(--text-primary)]">
+                  {careSchedules.find(s => s.enabled)?.schedule_time || 'Care'}
+                </span>
+                {careSchedules.some(s => s.enabled) && (
+                  <span className="w-2 h-2 bg-[var(--accent-green)] border border-[var(--border-strong)] rounded-full" />
+                )}
               </button>
 
               {/* Notification Bell Dropdown Container */}
@@ -590,6 +869,7 @@ export default function App() {
                   onClick={() => setIsNotificationOpen(prev => !prev)}
                   className="p-2 neo-surface hover:bg-[var(--surface-secondary)] border border-2 border-[var(--border-strong)] shadow-[2px_2px_0px_#111] transition-all relative"
                   title="Notifications"
+                  aria-label="Toggle Notifications"
                 >
                   <Bell className="w-4 h-4 text-[var(--text-primary)]" />
                   <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-[var(--accent-green)] border border-[var(--border-strong)] rounded-full" />
@@ -734,6 +1014,15 @@ export default function App() {
               currentUser={currentUser}
               baselineData={baselineEngineRef.current?.baseline}
               telemetryStream={telemetryStreamRef.current}
+              careSchedules={careSchedules}
+              careLogs={careLogs}
+              onOpenCareModal={() => setIsCareModalOpen(true)}
+              onCareTaken={handleCareTaken}
+              onCareSnooze={handleCareSnooze}
+              onCheckinSaved={async () => {
+                const updatedStress = await apiService.getStressIndicator();
+                if (updatedStress) setBackendStress(updatedStress);
+              }}
             />
           )}
 
@@ -765,7 +1054,29 @@ export default function App() {
               baselineData={baselineEngineRef.current?.baseline}
               onOpenJourney={() => setActiveTab('journey')}
               onOpenBaseline={() => setActiveTab('you')}
+              onOpenRecoveryHub={() => setActiveTab('recovery')}
               onBack={handleBackFromTalk}
+            />
+          )}
+
+          {/* CALM RECOVERY HUB (Interactive Action Workspace when elevated or opened manually) */}
+          {activeTab === 'recovery' && (
+            <RecoveryHubScreen
+              telemetry={telemetry}
+              latestReading={latestReading}
+              evaluation={evaluation}
+              backendStress={backendStress}
+              baselineData={baselineEngineRef.current?.baseline}
+              telemetryStream={telemetryStreamRef.current}
+              currentUser={currentUser}
+              onBack={() => setActiveTab('home')}
+              onOpenTalk={() => setActiveTab('talk')}
+              onOpenCareModal={() => setIsCareModalOpen(true)}
+              onResetLogged={() => refreshCareData()}
+              onContextSaved={async () => {
+                const updatedStress = await apiService.getStressIndicator();
+                if (updatedStress) setBackendStress(updatedStress);
+              }}
             />
           )}
 
@@ -831,12 +1142,89 @@ export default function App() {
         latestReading={latestReading}
         onOpenTalk={handleOpenTalk}
         onOpenBreathing={() => setIsBreathingOpen(true)}
+        onOpenRecoveryHub={() => setActiveTab('recovery')}
         onNavigate={(tab) => setActiveTab(tab)}
       />
 
       <BreathingModal
         isOpen={isBreathingOpen}
         onClose={() => setIsBreathingOpen(false)}
+        currentHr={telemetry?.stableHeartRate ?? telemetry?.heartRate ?? latestReading?.bpm ?? null}
+        onCompleteSession={async ({ preHr, cyclesCompleted }) => {
+          await apiService.logCareAction({
+            schedule_id: null,
+            title: '4-7-8 Breathing Reset',
+            status: 'breathing',
+            scheduled_for: '',
+            note: `Completed ${cyclesCompleted} cycle(s) for calm reset`,
+            hr_at_action: preHr
+          });
+          await refreshCareData();
+        }}
+      />
+
+      <CareScheduleModal
+        isOpen={isCareModalOpen}
+        onClose={() => setIsCareModalOpen(false)}
+        schedules={careSchedules}
+        careLogs={careLogs}
+        insightsData={careInsights}
+        familySettings={familySettings}
+        familyEscalations={familyEscalations}
+        onSaveFamilySettings={async (payload) => {
+          await apiService.saveFamilySettings(payload);
+          await refreshCareData();
+        }}
+        onTestEscalation={async (item) => {
+          const res = await apiService.dispatchCareEscalation({
+            schedule_id: item?.id && item.id !== 'demo_preview' ? item.id : null,
+            title: item?.title || 'High-Priority Care Routine',
+            reason: 'Live safety-net verification test (3 snoozes / 20m unconfirmed simulation)',
+            heart_rate: telemetryRef.current?.heartRate ?? null,
+            is_moving: Boolean(telemetryRef.current?.isMoving),
+            force_demo: true
+          });
+          await refreshCareData();
+          return res;
+        }}
+        onLoadFamilyPreview={(code) => apiService.getFamilyPublicSummary(code)}
+        activeReminder={activeCareReminder}
+        hwStatusText={careHwStatus}
+        onTakenReminder={(item) => handleCareTaken(item)}
+        onSnoozeReminder={(item) => handleCareSnooze(item)}
+        onDismissReminder={() => setActiveCareReminder(null)}
+        isHardwareConnected={Boolean(telemetry?.isHardware)}
+        connectionType={telemetry?.connectionType}
+        onCreateSchedule={async (payload) => {
+          await apiService.createCareSchedule(payload);
+          await refreshCareData();
+        }}
+        onToggleSchedule={async (id, enabled) => {
+          await apiService.updateCareSchedule(id, { enabled });
+          await refreshCareData();
+        }}
+        onDeleteSchedule={async (id) => {
+          await apiService.deleteCareSchedule(id);
+          await refreshCareData();
+        }}
+        onTestReminder={(item) => triggerCareAlert(item, { bypassMotion: true })}
+      />
+
+      <CareReminderPopup
+        activeReminder={activeCareReminder}
+        isModalOpen={isCareModalOpen}
+        hwStatusText={careHwStatus}
+        isVoiceMuted={isCareVoiceMuted}
+        onToggleVoiceMute={() => {
+          setIsCareVoiceMuted((prev) => {
+            const next = !prev;
+            try { localStorage.setItem('awen_care_voice_muted', String(next)); } catch {}
+            return next;
+          });
+        }}
+        onTaken={(item) => handleCareTaken(item)}
+        onSnooze={(item) => handleCareSnooze(item)}
+        onDismiss={() => setActiveCareReminder(null)}
       />
 
       {/* ── GLOBAL MODALS ── */}
@@ -848,6 +1236,8 @@ export default function App() {
         onOpenReport={() => setIsReportModalOpen(true)}
         onOpenPrivacy={() => setIsPrivacyModalOpen(true)}
         onOpenBreathing={() => setIsBreathingOpen(true)}
+        onOpenCareSchedule={() => setIsCareModalOpen(true)}
+        onOpenRecoveryHub={() => setActiveTab('recovery')}
       />
 
       <PrivacyModal

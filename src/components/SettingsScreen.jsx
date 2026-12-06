@@ -77,7 +77,7 @@ export const SettingsScreen = ({
   };
 
   return (
-    <div className="w-full max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-24 lg:pb-16 text-left space-y-8 animate-fadeIn">
+    <div className="w-full max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-10 text-left space-y-8 animate-fadeIn">
       
       {/* Header */}
       <div className="border-b-2 border-[var(--border-strong)] pb-4 flex flex-wrap items-center justify-between gap-4">
@@ -87,7 +87,7 @@ export const SettingsScreen = ({
             <span>Settings & System Preferences</span>
           </h1>
           <p className="text-sm text-[var(--text-secondary)] font-medium mt-1">
-            Configure display units, hardware serial ports, baseline calibration, and clinical data export.
+            Configure display units, hardware serial ports, baseline calibration, and wellness data export.
           </p>
         </div>
 
@@ -564,7 +564,7 @@ export const SettingsScreen = ({
                 <div className="flex items-center gap-2">
                   <Wifi className="w-4 h-4 text-[var(--accent-green-dark)] shrink-0" />
                   <span className="text-[11px] font-medium text-[var(--text-primary)]">
-                    Dual Ingestion: <strong>Wi-Fi REST</strong> (http://172.17.106.254/api/telemetry) &amp; <strong>W3C Web Serial USB CDC</strong> (115,200 baud).
+                    Dual Ingestion: <strong>Wi-Fi REST</strong> ({telemetryStream?.esp32BaseUrl || 'http://10.140.154.254'}/api/telemetry) &amp; <strong>W3C Web Serial USB CDC</strong> (115,200 baud).
                   </span>
                 </div>
                 <button

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Compass, Sparkles, Calendar, TrendingUp, ShieldCheck, Loader2, Info, Database, Clock, RefreshCw } from 'lucide-react';
 import { apiService } from '../services/apiService';
 import { insightEngine } from '../services/insightEngine';
+import { formatISTDateTime } from '../utils/timeFormat';
 
 export const JourneyScreen = ({ baselineData, evaluation, currentUser }) => {
   const [weeklyHistory, setWeeklyHistory] = useState([]);
@@ -91,13 +92,13 @@ export const JourneyScreen = ({ baselineData, evaluation, currentUser }) => {
   const getMonthlyReflection = () => {
     if (confidenceState === 'Stable baseline' || confidenceState === 'Developing baseline') {
       return {
-        title: "Established Quiet Signature",
-        body: `AWEN has observed your natural quiet signature centered around ${restingHr.toFixed(1)} bpm (±${hrStdDev} bpm variance). Maintaining regular quiet breaks supports your natural recovery.`
+        title: "Established Quiet Pattern",
+        body: `AWEN has observed your natural quiet pattern centered around ${restingHr.toFixed(1)} bpm (±${hrStdDev} bpm variance). Maintaining regular quiet breaks supports your natural recovery.`
       };
     }
     return {
       title: "Baseline Calibration",
-      body: `AWEN is currently calibrating your natural resting signature (${confidenceState}). Continue wearing your device during quiet periods to strengthen personalized observations.`
+      body: `AWEN is currently calibrating your natural resting pattern (${confidenceState}). Continue wearing your device during quiet periods to strengthen personalized observations.`
     };
   };
 
@@ -105,7 +106,7 @@ export const JourneyScreen = ({ baselineData, evaluation, currentUser }) => {
   const monthlyRef = getMonthlyReflection();
 
   return (
-    <div className="w-full max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 pt-8 pb-24 lg:pb-12 space-y-6 animate-fadeIn text-left">
+    <div className="w-full max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-10 space-y-6 animate-fadeIn text-left">
       
       {/* 1. TITLE & SUBTITLE */}
       <div className="space-y-3">
@@ -321,7 +322,7 @@ export const JourneyScreen = ({ baselineData, evaluation, currentUser }) => {
                 {recentReadings.map((r) => (
                   <tr key={r.id} className="hover:bg-[var(--surface-secondary)] transition-colors">
                     <td className="p-2 whitespace-nowrap text-[11px]">
-                      {new Date(r.created_at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                      {formatISTDateTime(r.created_at_ist || r.created_at)}
                     </td>
                     <td className="p-2 font-bold text-[var(--text-primary)]">
                       {(r.heart_rate ?? r.bpm) ? `${Number(r.heart_rate ?? r.bpm).toFixed(1)} BPM` : '--'}

@@ -149,6 +149,11 @@ class ChatRequest(BaseModel):
     message: str
     context: Optional[Dict[str, Any]] = None
     history: Optional[List[Dict[str, Any]]] = None
+    session_id: Optional[str] = None
+
+class ChatSessionCreatePayload(BaseModel):
+    title: Optional[str] = Field("New Chat", max_length=60)
+    topic: Optional[str] = Field("general", max_length=40)
 
 class UserBaselinePayload(BaseModel):
     resting_hr: Optional[float] = None
@@ -178,6 +183,56 @@ class StressEvaluationPayload(BaseModel):
     user_baseline: Optional[UserBaselinePayload] = None
     checkin_mood: Optional[str] = None
     checkin_notes: Optional[str] = None
+
+class CareSchedulePayload(BaseModel):
+    title: str = Field(..., min_length=1, max_length=80)
+    dose_note: Optional[str] = Field("", max_length=120)
+    schedule_time: str = Field(..., pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    repeat_daily: Optional[bool] = True
+    alert_mode: Optional[str] = "both"
+    motion_smart_snooze: Optional[bool] = True
+    priority: Optional[str] = "standard"
+
+class CareSchedulePatchPayload(BaseModel):
+    title: Optional[str] = Field(None, min_length=1, max_length=80)
+    dose_note: Optional[str] = Field(None, max_length=120)
+    schedule_time: Optional[str] = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    repeat_daily: Optional[bool] = None
+    alert_mode: Optional[str] = None
+    motion_smart_snooze: Optional[bool] = None
+    priority: Optional[str] = None
+    enabled: Optional[bool] = None
+
+class CareLogPayload(BaseModel):
+    schedule_id: Optional[str] = None
+    title: str = Field(..., min_length=1, max_length=80)
+    status: str = "taken"
+    scheduled_for: Optional[str] = ""
+    note: Optional[str] = ""
+    hr_at_action: Optional[float] = None
+
+class Esp32RemindPayload(BaseModel):
+    label: str = Field(..., min_length=1, max_length=48)
+    dose_note: Optional[str] = ""
+    ip: Optional[str] = None
+
+class Esp32BreathePayload(BaseModel):
+    phase: str = Field(..., min_length=1, max_length=24)
+    ip: Optional[str] = None
+
+class FamilySettingsPayload(BaseModel):
+    enabled: bool = False
+    caregiver_name: Optional[str] = Field("", max_length=80)
+    telegram_bot_token: Optional[str] = Field("", max_length=160)
+    telegram_chat_id: Optional[str] = Field("", max_length=64)
+
+class CareEscalatePayload(BaseModel):
+    schedule_id: Optional[str] = None
+    title: str = Field(..., min_length=1, max_length=80)
+    reason: str = Field("Unconfirmed high-priority routine", max_length=160)
+    heart_rate: Optional[float] = None
+    is_moving: Optional[bool] = False
+    force_demo: Optional[bool] = False
 
 # ----------------- Real Authentication Middleware / Dependency -----------------
 
@@ -960,6 +1015,7 @@ def analyze_telemetry(
 
     accel_mag = float(payload.accel_magnitude) if payload.accel_magnitude is not None else 1.0
     motion_flag = bool(payload.is_moving) or (accel_mag > 1.20) or (accel_mag < 0.80)
+    ctx_adj = database.get_adaptive_context_offset(user_id) if user_id else {"offset_bpm": 0.0, "reason_text": ""}
 
     analysis = engine.analyze_readings(
         hr=payload.heart_rate,
@@ -971,7 +1027,9 @@ def analyze_telemetry(
         accel_magnitude=accel_mag,
         is_moving=motion_flag,
         user_id=user_id,
-        observation_mode=obs_mode
+        observation_mode=obs_mode,
+        context_offset_bpm=ctx_adj.get("offset_bpm", 0.0),
+        context_reason=ctx_adj.get("reason_text", ""),
     )
     analysis["device_id"] = payload.device_id or "AWEN_ESP32_01"
     analysis["timestamp"] = payload.timestamp or datetime.utcnow().isoformat()
@@ -1009,6 +1067,7 @@ def get_current_stress_indicator(current_user: dict = Depends(get_current_user))
     _ensure_user_ml_trained(user_id)
     mag = latest_reading.get("accel_magnitude")
     is_mov = bool(mag is not None and (float(mag) > 1.20 or float(mag) < 0.80))
+    ctx_adj = database.get_adaptive_context_offset(user_id)
 
     stress = engine.calculate_stress_indicator(
         hr=latest_reading.get("bpm"),
@@ -1020,7 +1079,9 @@ def get_current_stress_indicator(current_user: dict = Depends(get_current_user))
         checkin_mood=latest_checkin.get("mood") if latest_checkin else None,
         checkin_notes=latest_checkin.get("notes") if latest_checkin else None,
         user_id=user_id,
-        observation_mode=bool(current_user.get("observation_mode"))
+        observation_mode=bool(current_user.get("observation_mode")),
+        context_offset_bpm=ctx_adj.get("offset_bpm", 0.0),
+        context_reason=ctx_adj.get("reason_text", ""),
     )
     stress["data_source"] = "sqlite"
     stress["reading_timestamp"] = latest_reading.get("created_at")
@@ -1054,6 +1115,7 @@ def evaluate_stress_indicator(
             mood = chks[0].get("mood")
             notes = chks[0].get("notes")
 
+    ctx_adj = database.get_adaptive_context_offset(user_id) if user_id else {"offset_bpm": 0.0, "reason_text": ""}
     res = engine.calculate_stress_indicator(
         hr=payload.heart_rate,
         temp=payload.temperature,
@@ -1064,9 +1126,15 @@ def evaluate_stress_indicator(
         checkin_mood=mood,
         checkin_notes=notes,
         user_id=user_id,
-        observation_mode=bool(user.get("observation_mode")) if user else False
+        observation_mode=bool(user.get("observation_mode")) if user else False,
+        context_offset_bpm=ctx_adj.get("offset_bpm", 0.0),
+        context_reason=ctx_adj.get("reason_text", ""),
     )
     return res
+
+@app.get("/api/user/context-offset")
+def get_user_context_offset(current_user: dict = Depends(get_current_user)):
+    return database.get_adaptive_context_offset(current_user["id"])
 
 
 # ----------------- Supportive Companion Chat -----------------
@@ -1077,7 +1145,8 @@ def _generate_local_grounded_reply(
     telemetry_data: Optional[dict],
     baseline_data: Optional[dict],
     stress_data: Optional[dict] = None,
-    observations: Optional[list] = None
+    observations: Optional[list] = None,
+    memory_notes: Optional[list] = None,
 ) -> str:
     """Deterministic zero-hallucination wellness response grounded strictly in real telemetry & baseline."""
     lower = (user_msg or "").lower()
@@ -1119,7 +1188,48 @@ def _generate_local_grounded_reply(
     if observations:
         obs_note = f" Recent note: {observations[0].get('message', '')}"
 
-    return f"{vitals_sentence}{stress_sentence} {advice}{obs_note}".strip()
+    mem_note = ""
+    if memory_notes:
+        mem_bits = [m.get("fact", "") for m in memory_notes[:2] if m.get("fact")]
+        if mem_bits:
+            mem_note = f" Remembering from our earlier chats: {'; '.join(mem_bits)}."
+
+    return f"{vitals_sentence}{stress_sentence} {advice}{obs_note}{mem_note}".strip()
+
+
+@app.get("/api/chat/sessions")
+def list_chat_sessions(current_user: dict = Depends(get_current_user)):
+    sessions = database.get_chat_sessions(current_user["id"])
+    memories = database.get_user_memory_notes(current_user["id"], limit=8)
+    return {"sessions": sessions, "memory_notes": memories}
+
+
+@app.post("/api/chat/sessions")
+def create_chat_session_route(payload: ChatSessionCreatePayload, current_user: dict = Depends(get_current_user)):
+    session = database.create_chat_session(current_user["id"], title=payload.title or "New Chat", topic=payload.topic or "general")
+    return {"session": session}
+
+
+@app.get("/api/chat/sessions/{session_id}/messages")
+def get_chat_session_messages_route(session_id: str, current_user: dict = Depends(get_current_user)):
+    messages = database.get_chat_session_messages(current_user["id"], session_id)
+    return {"session_id": session_id, "messages": messages}
+
+
+@app.delete("/api/chat/sessions/{session_id}")
+def delete_chat_session_route(session_id: str, current_user: dict = Depends(get_current_user)):
+    deleted = database.delete_chat_session(current_user["id"], session_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Chat session not found.")
+    return {"deleted": True, "id": session_id}
+
+
+@app.delete("/api/chat/memory/{note_id}")
+def delete_chat_memory_route(note_id: str, current_user: dict = Depends(get_current_user)):
+    deleted = database.delete_user_memory_note(current_user["id"], note_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Memory note not found.")
+    return {"deleted": True, "id": note_id}
 
 
 @app.post("/api/chat")
@@ -1214,9 +1324,16 @@ def awen_chat(
             pass
 
     obs_list = []
+    memory_notes = []
+    care_schedules = []
+    db_session_turns = []
     if current_user:
         try:
             obs_list = database.get_observations(current_user["id"], limit=3)
+            memory_notes = database.get_user_memory_notes(current_user["id"], limit=8)
+            care_schedules = database.get_care_schedules(current_user["id"])
+            if payload.session_id:
+                db_session_turns = database.get_chat_session_messages(current_user["id"], payload.session_id, limit=10)
         except Exception:
             pass
 
@@ -1225,28 +1342,38 @@ def awen_chat(
         hr_s = telemetry_data.get("heartRate") or telemetry_data.get("heart_rate") or telemetry_data.get("bpm")
         if hr_s is not None and float(hr_s) > 0:
             mag_s = telemetry_data.get("accelMagnitude") or telemetry_data.get("accel_magnitude") or 1.0
+            ctx_adj = database.get_adaptive_context_offset(current_user["id"]) if current_user else {"offset_bpm": 0.0, "reason_text": ""}
             stress_data = engine.calculate_stress_indicator(
                 hr=float(hr_s),
                 temp=telemetry_data.get("temperature") or telemetry_data.get("temp"),
                 accel_magnitude=float(mag_s),
                 activity=telemetry_data.get("activity") or telemetry_data.get("activity_state") or "Resting",
                 user_baseline=baseline_data,
-                user_id=current_user["id"] if current_user else None
+                user_id=current_user["id"] if current_user else None,
+                context_offset_bpm=ctx_adj.get("offset_bpm", 0.0),
+                context_reason=ctx_adj.get("reason_text", ""),
             )
 
     api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     if not api_key or not GENAI_AVAILABLE:
-        local_reply = _generate_local_grounded_reply(msg, user_name, telemetry_data, baseline_data, stress_data, obs_list)
+        local_reply = _generate_local_grounded_reply(
+            msg, user_name, telemetry_data, baseline_data, stress_data, obs_list, memory_notes
+        )
+        saved_conv = None
         if current_user:
             try:
-                database.insert_conversation(current_user["id"], payload.message, local_reply, topic="wellness_local")
+                saved_conv = database.insert_conversation(
+                    current_user["id"], payload.message, local_reply, topic="wellness_local", session_id=payload.session_id
+                )
             except Exception:
                 pass
         return {
             "reply": local_reply,
             "tone": "supportive",
             "source": "local_grounded",
-            "model": "awen-grounded-fallback"
+            "model": "awen-grounded-fallback",
+            "session_id": saved_conv.get("session_id") if saved_conv else payload.session_id,
+            "session_title": saved_conv.get("session_title") if saved_conv else None,
         }
 
     # Build grounded telemetry status
@@ -1316,6 +1443,8 @@ def awen_chat(
     telemetry_summary = "\n".join(telemetry_lines)
     baseline_summary = "\n".join(baseline_lines)
     observations_summary = "\n".join(recent_obs_lines)
+    memory_summary = "\n".join([f"  - {m.get('fact')}" for m in memory_notes]) if memory_notes else "  - No prior cross-session memory notes yet."
+    care_summary = "\n".join([f"  - {c.get('title')} at {c.get('schedule_time')}" for c in care_schedules if c.get("enabled")]) if care_schedules else "  - No active care routines."
 
     system_instruction = f"""You are AWEN (Adaptive Wellness & Emotional Navigation), an emotionally intelligent, friendly, simple, and supportive personal wellness companion.
 You are designed for students, corporate employees, working professionals, and general everyday users.
@@ -1336,9 +1465,14 @@ CRITICAL DATA GROUNDING RULES:
 - NEVER invent, simulate, or hallucinate sensor readings, vital signs, or health events that are not listed.
 - If a reading or metric is marked as UNAVAILABLE or missing, clearly state that it is not currently available or connected if asked. Do NOT invent numbers.
 - Keep responses concise, warm, and natural (typically 2 to 4 sentences unless the user explicitly requests an in-depth explanation).
+- Use the User's Long-Term Memory notes naturally when relevant (e.g. remembering their upcoming exams, sleep, or routines without being creepy).
 
 CURRENT USER CONTEXT:
 - User Name: {user_name}
+- Remembered Cross-Session Context:
+{memory_summary}
+- Personal Care Routines:
+{care_summary}
 - Available Live Telemetry:
 {telemetry_summary}
 - Personal Baseline Corridor:
@@ -1347,7 +1481,7 @@ CURRENT USER CONTEXT:
 {observations_summary}
 """
 
-    # 5. Build multi-turn conversational contents
+    # 5. Build multi-turn conversational contents (prefer client history or persisted session turns)
     contents = []
     if payload.history and isinstance(payload.history, list):
         for turn in payload.history[-8:]:
@@ -1361,6 +1495,12 @@ CURRENT USER CONTEXT:
             t = turn.get("content") or turn.get("text") or ""
             if t.strip():
                 contents.append(types.Content(role=role, parts=[types.Part.from_text(text=t.strip())]))
+    elif db_session_turns:
+        for turn in db_session_turns[-6:]:
+            if turn.get("user_message"):
+                contents.append(types.Content(role="user", parts=[types.Part.from_text(text=turn["user_message"])]))
+            if turn.get("awen_response"):
+                contents.append(types.Content(role="model", parts=[types.Part.from_text(text=turn["awen_response"])]))
 
     contents.append(types.Content(role="user", parts=[types.Part.from_text(text=msg)]))
 
@@ -1383,13 +1523,15 @@ CURRENT USER CONTEXT:
             )
             reply_text = response.text.strip() if response and response.text else "I'm here with you. How can I support your wellness today?"
 
+            saved_conv = None
             if current_user:
                 try:
-                    database.insert_conversation(
+                    saved_conv = database.insert_conversation(
                         user_id=current_user["id"],
                         user_message=payload.message,
                         awen_response=reply_text,
-                        topic="wellness"
+                        topic="wellness",
+                        session_id=payload.session_id
                     )
                 except Exception:
                     pass
@@ -1398,25 +1540,269 @@ CURRENT USER CONTEXT:
                 "reply": reply_text,
                 "tone": "supportive",
                 "source": "gemini",
-                "model": model_name
+                "model": model_name,
+                "session_id": saved_conv.get("session_id") if saved_conv else payload.session_id,
+                "session_title": saved_conv.get("session_title") if saved_conv else None,
             }
         except Exception as e:
             last_error = e
             logger.warning(f"Gemini model {model_name} attempt failed: {e}. Trying fallback if available.")
 
     logger.warning(f"All Gemini models failed ({last_error}); returning deterministic grounded fallback.")
-    local_reply = _generate_local_grounded_reply(msg, user_name, telemetry_data, baseline_data, stress_data, obs_list)
+    local_reply = _generate_local_grounded_reply(
+        msg, user_name, telemetry_data, baseline_data, stress_data, obs_list, memory_notes
+    )
+    saved_conv = None
     if current_user:
         try:
-            database.insert_conversation(current_user["id"], payload.message, local_reply, topic="wellness_local")
+            saved_conv = database.insert_conversation(
+                current_user["id"], payload.message, local_reply, topic="wellness_local", session_id=payload.session_id
+            )
         except Exception:
             pass
     return {
         "reply": local_reply,
         "tone": "supportive",
         "source": "local_grounded",
-        "model": "awen-grounded-fallback"
+        "model": "awen-grounded-fallback",
+        "session_id": saved_conv.get("session_id") if saved_conv else payload.session_id,
+        "session_title": saved_conv.get("session_title") if saved_conv else None,
     }
+
+
+# ----------------- Care & Routine Schedules + ESP32 Reminder Dispatch -----------------
+
+@app.post("/api/esp32/remind")
+def trigger_esp32_reminder(payload: Esp32RemindPayload):
+    """
+    Dispatches a care/medicine reminder pulse & OLED overlay to a reachable Wi-Fi ESP32 unit.
+    Always returns HTTP 200 with dispatched=False if hardware is offline so browser voice/popup still fires.
+    """
+    target = (payload.ip or os.getenv("ESP32_BASE_URL", "http://10.140.154.254")).strip()
+    if not target.startswith("http://") and not target.startswith("https://"):
+        target = f"http://{target}"
+    target = target.rstrip("/")
+
+    safe_label = payload.label.strip()[:28]
+    query_params = urllib.parse.urlencode({"label": safe_label})
+    candidate_hosts = _discover_local_esp32_candidates(target)
+    last_err = None
+
+    for host_url in candidate_hosts:
+        url = f"{host_url}/api/remind?{query_params}"
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "AWEN-FastAPI-Bridge/1.0", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=1.0) as resp:
+                body = resp.read().decode(errors="ignore").strip()
+                return {
+                    "dispatched": True,
+                    "host": host_url,
+                    "label": safe_label,
+                    "response": body[:160],
+                }
+        except Exception as e:
+            last_err = str(e)
+
+    return {
+        "dispatched": False,
+        "host": None,
+        "label": safe_label,
+        "detail": last_err or "No ESP32 reachable over Wi-Fi",
+    }
+
+
+@app.post("/api/esp32/breathe")
+def trigger_esp32_breath_phase(payload: Esp32BreathePayload):
+    """Lightweight OLED breathing cue relay (e.g. 'INHALE 4s', 'HOLD 7s', 'OFF')."""
+    target = (payload.ip or os.getenv("ESP32_BASE_URL", "http://10.140.154.254")).strip()
+    if not target.startswith("http://") and not target.startswith("https://"):
+        target = f"http://{target}"
+    target = target.rstrip("/")
+
+    safe_phase = payload.phase.strip()[:18]
+    query_params = urllib.parse.urlencode({"phase": safe_phase})
+    for host_url in _discover_local_esp32_candidates(target):
+        url = f"{host_url}/api/breathe?{query_params}"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "AWEN-FastAPI-Bridge/1.0"})
+            with urllib.request.urlopen(req, timeout=0.8) as resp:
+                return {"dispatched": True, "host": host_url, "phase": safe_phase, "status": resp.status}
+        except Exception:
+            continue
+    return {"dispatched": False, "phase": safe_phase}
+
+
+@app.get("/api/care/schedules")
+def list_care_schedules(current_user: dict = Depends(get_current_user)):
+    schedules = database.get_care_schedules(current_user["id"])
+    return {"schedules": schedules}
+
+
+@app.post("/api/care/schedules")
+def add_care_schedule(payload: CareSchedulePayload, current_user: dict = Depends(get_current_user)):
+    created = database.create_care_schedule(
+        user_id=current_user["id"],
+        title=payload.title,
+        schedule_time=payload.schedule_time,
+        dose_note=payload.dose_note or "",
+        repeat_daily=bool(payload.repeat_daily),
+        alert_mode=payload.alert_mode or "both",
+        motion_smart_snooze=bool(payload.motion_smart_snooze),
+        priority=payload.priority or "standard",
+    )
+    return {"schedule": created}
+
+
+@app.patch("/api/care/schedules/{schedule_id}")
+def patch_care_schedule(
+    schedule_id: str,
+    payload: CareSchedulePatchPayload,
+    current_user: dict = Depends(get_current_user),
+):
+    updates = payload.model_dump(exclude_unset=True)
+    updated = database.update_care_schedule(current_user["id"], schedule_id, updates)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Care schedule not found.")
+    return {"schedule": updated}
+
+
+@app.delete("/api/care/schedules/{schedule_id}")
+def remove_care_schedule(schedule_id: str, current_user: dict = Depends(get_current_user)):
+    deleted = database.delete_care_schedule(current_user["id"], schedule_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Care schedule not found.")
+    return {"deleted": True, "id": schedule_id}
+
+
+@app.post("/api/care/logs")
+def create_care_log(payload: CareLogPayload, current_user: dict = Depends(get_current_user)):
+    log_entry = database.log_care_action(
+        user_id=current_user["id"],
+        schedule_id=payload.schedule_id,
+        title=payload.title,
+        status=payload.status,
+        scheduled_for=payload.scheduled_for or "",
+        note=payload.note or "",
+        hr_at_action=payload.hr_at_action,
+    )
+    return {"log": log_entry}
+
+
+@app.get("/api/care/logs")
+def list_care_logs(limit: int = Query(50, ge=1, le=200), current_user: dict = Depends(get_current_user)):
+    logs = database.get_care_logs(current_user["id"], limit=limit)
+    return {"logs": logs}
+
+
+@app.get("/api/care/insights")
+def get_care_insights(current_user: dict = Depends(get_current_user)):
+    return database.get_care_physiology_correlations(current_user["id"])
+
+
+# ----------------- Opt-In Caregiver / Family Safety Net & Escalations -----------------
+
+@app.get("/api/care/family-settings")
+def get_care_family_settings(current_user: dict = Depends(get_current_user)):
+    settings = database.get_family_settings(current_user["id"])
+    escalations = database.get_care_escalations(current_user["id"], limit=15)
+    return {"settings": settings, "escalations": escalations}
+
+
+@app.put("/api/care/family-settings")
+def save_care_family_settings(payload: FamilySettingsPayload, current_user: dict = Depends(get_current_user)):
+    updated = database.upsert_family_settings(
+        user_id=current_user["id"],
+        enabled=payload.enabled,
+        caregiver_name=payload.caregiver_name or "",
+        telegram_bot_token=payload.telegram_bot_token or "",
+        telegram_chat_id=payload.telegram_chat_id or "",
+    )
+    return {"settings": updated}
+
+
+@app.get("/api/care/escalations")
+def list_care_escalations(limit: int = Query(20, ge=1, le=100), current_user: dict = Depends(get_current_user)):
+    return {"escalations": database.get_care_escalations(current_user["id"], limit=limit)}
+
+
+@app.post("/api/care/escalate")
+def dispatch_care_escalation(payload: CareEscalatePayload, current_user: dict = Depends(get_current_user)):
+    """
+    Opt-in Family Safety Net dispatch when a high-priority routine hits 3 snoozes
+    or 20 minutes unconfirmed. Sends polite Telegram Bot alert if configured, and logs to Family Care Summary.
+    """
+    user_id = current_user["id"]
+    settings = database.get_family_settings(user_id)
+    if not settings.get("enabled") and not payload.force_demo:
+        return {"escalated": False, "detail": "Family Safety Net is disabled (opt-in off)."}
+
+    baseline = database.get_user_baseline(user_id) or {}
+    rhr = round(float(baseline.get("resting_hr") or 72.0), 1)
+    hr_str = f"{round(float(payload.heart_rate), 1)} BPM" if payload.heart_rate is not None else "Standby"
+    state_lbl = "Moving" if payload.is_moving else "Resting"
+    snapshot = f"Pulse: {hr_str} ({state_lbl} · baseline {rhr} BPM)"
+
+    first_name = (current_user.get("name") or "AWEN User").split(" ")[0]
+    bot_token = (settings.get("telegram_bot_token") or "").strip()
+    chat_id = (settings.get("telegram_chat_id") or "").strip()
+
+    telegram_ok = False
+    delivery_status = "family_summary_logged"
+    if bot_token and chat_id:
+        msg_text = (
+            f"AWEN Gentle Family Check-In\n"
+            f"Person: {first_name}\n"
+            f"Routine missed check-in: {payload.title}\n"
+            f"Reason: {payload.reason}\n"
+            f"Context: {snapshot}"
+        )
+        try:
+            tg_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+            data_bytes = json.dumps({"chat_id": chat_id, "text": msg_text}).encode("utf-8")
+            req = urllib.request.Request(
+                tg_url,
+                data=data_bytes,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                if resp.status == 200:
+                    telegram_ok = True
+                    delivery_status = "telegram_sent"
+        except Exception as e:
+            delivery_status = f"family_summary_logged (telegram_unavailable: {str(e)[:60]})"
+
+    record = database.create_care_escalation(
+        user_id=user_id,
+        schedule_id=payload.schedule_id,
+        title=payload.title,
+        reason=payload.reason,
+        telemetry_snapshot=snapshot,
+        delivery_status=delivery_status,
+        telegram_ok=telegram_ok,
+    )
+    return {
+        "escalated": True,
+        "telegram_ok": telegram_ok,
+        "delivery_status": delivery_status,
+        "escalation": record,
+        "share_code": settings.get("share_code"),
+    }
+
+
+@app.get("/api/family/{share_code}")
+def get_family_public_summary_view(share_code: str):
+    """
+    Read-only Family Care Summary view accessible via unguessable share_code.
+    Exposes zero credentials, emails, or clinical diagnoses.
+    """
+    summary = database.get_family_public_summary(share_code)
+    if not summary:
+        raise HTTPException(status_code=404, detail="Family Care Summary link not found.")
+    return summary
 
 
 # ----------------- WebSocket Live Telemetry -----------------

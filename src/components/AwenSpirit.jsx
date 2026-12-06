@@ -19,7 +19,9 @@ const AwenSpiritComponent = ({
   size = 240,
   interactive = true,
   onClick = null,
-  caption = ""
+  caption = "",
+  breathPhase = null, // null | "idle" | "inhale" | "hold" | "exhale" | "rest"
+  breathDuration = 4
 }) => {
   const [isBlinking, setIsBlinking] = useState(false);
   const [isWaving, setIsWaving] = useState(false);
@@ -70,23 +72,47 @@ const AwenSpiritComponent = ({
   const gradId = `mochiGrad_${wellnessState || 'default'}`;
   const haloId = `haloGrad_${wellnessState || 'default'}`;
 
+  // Guided breathing kinematics (Inhale expands smoothly, Hold glows calm, Exhale softens down)
+  const isBreathingMode = Boolean(breathPhase);
+  const safeDuration = Math.max(0.6, Math.min(10, Number(breathDuration) || 4));
+  const breathScale =
+    breathPhase === 'inhale' || breathPhase === 'hold'
+      ? 1.18
+      : breathPhase === 'exhale'
+        ? 0.9
+        : 1;
+  const breathLiftY =
+    breathPhase === 'inhale' || breathPhase === 'hold'
+      ? -6
+      : breathPhase === 'exhale'
+        ? 5
+        : 0;
+  const breathAnimDuration = breathPhase === 'idle' ? 0.6 : safeDuration;
+
   return (
     <div 
       className={`relative inline-flex flex-col items-center justify-center select-none ${interactive ? 'cursor-pointer group' : ''}`}
       onClick={handleClick}
     >
-      {/* Background Soft Aura Glow */}
+      {/* Background Soft Aura Glow (reacts organically during guided breath) */}
       <div 
-        className="absolute rounded-full transition-all duration-700 pointer-events-none animate-spirit-pulse"
+        className={`rounded-full pointer-events-none transition-all ease-in-out ${isBreathingMode ? '' : 'animate-spirit-pulse duration-700'} absolute`}
         style={{
           width: size * 1.5,
           height: size * 1.5,
+          transform: isBreathingMode
+            ? `scale(${breathPhase === 'inhale' || breathPhase === 'hold' ? 1.16 : breathPhase === 'exhale' ? 0.84 : 0.96})`
+            : undefined,
+          opacity: isBreathingMode
+            ? (breathPhase === 'inhale' || breathPhase === 'hold' ? 0.95 : breathPhase === 'exhale' ? 0.45 : 0.65)
+            : undefined,
+          transitionDuration: isBreathingMode ? `${breathAnimDuration}s` : undefined,
           background: `radial-gradient(circle, ${theme.auraColor} 0%, rgba(8,13,24,0) 70%)`
         }}
       />
 
       {/* Floating Spirit Body Container */}
-      <div className={`relative animate-spirit-float transition-all duration-300 ${isWaving ? 'scale-110 -rotate-3' : 'group-hover:scale-105'}`}>
+      <div className={`relative ${isBreathingMode ? '' : 'animate-spirit-float'} transition-all duration-300 ${isWaving ? 'scale-110 -rotate-3' : (interactive ? 'group-hover:scale-105' : '')}`}>
         
         {/* Sleeping Zzz Particles */}
         {activeExpression === "sleeping" && (
@@ -122,6 +148,18 @@ const AwenSpiritComponent = ({
             </linearGradient>
           </defs>
 
+          {/* Breathing Kinematic Wrapper (expands on Inhale, holds serene, softens on Exhale) */}
+          <g
+            style={
+              isBreathingMode
+                ? {
+                    transformOrigin: '100px 115px',
+                    transform: `translateY(${breathLiftY}px) scale(${breathScale})`,
+                    transition: `transform ${breathAnimDuration}s cubic-bezier(0.42, 0, 0.58, 1)`
+                  }
+                : undefined
+            }
+          >
           {/* Halo Ring */}
           <ellipse 
             cx="100" 
@@ -151,46 +189,64 @@ const AwenSpiritComponent = ({
 
           {/* Left Crystal Fin */}
           <path 
-            d="M 52 75 C 32 65, 38 95, 58 92 Z" 
+            d={
+              breathPhase === 'inhale' || breathPhase === 'hold'
+                ? "M 52 72 C 26 54, 34 88, 58 90 Z"
+                : "M 52 75 C 32 65, 38 95, 58 92 Z"
+            }
             fill={theme.finColor} 
             opacity="0.85"
-            className="transition-all duration-500"
+            className="transition-all duration-700"
           />
           {/* Right Waving Crystal Fin */}
           <path 
-            d={isWaving ? "M 148 75 C 178 50, 172 80, 142 92 Z" : "M 148 75 C 168 65, 162 95, 142 92 Z"} 
+            d={
+              isWaving
+                ? "M 148 75 C 178 50, 172 80, 142 92 Z"
+                : breathPhase === 'inhale' || breathPhase === 'hold'
+                  ? "M 148 72 C 174 54, 166 88, 142 90 Z"
+                  : "M 148 75 C 168 65, 162 95, 142 92 Z"
+            } 
             fill={theme.finColor} 
             opacity="0.85"
-            className="transition-all duration-300"
+            className="transition-all duration-700"
           />
 
-          {/* Tiny Chubby Left Arm / Paw (State-Aware Gesture) */}
+          {/* Tiny Chubby Left Arm / Paw (State-Aware + Breath Gesture) */}
           <path 
             d={
-              activeExpression === "thinking" || activeExpression === "listening"
-                ? "M 40 114 C 22 104, 26 122, 42 126 Z"
-                : activeExpression === "celebrating" || activeExpression === "happy"
-                ? "M 40 114 C 20 108, 24 126, 42 126 Z"
-                : "M 40 114 C 24 116, 26 132, 42 128 Z"
+              breathPhase === 'inhale' || breathPhase === 'hold'
+                ? "M 40 112 C 16 96, 22 118, 42 124 Z"
+                : breathPhase === 'exhale'
+                  ? "M 40 116 C 24 122, 28 138, 44 130 Z"
+                  : activeExpression === "thinking" || activeExpression === "listening"
+                    ? "M 40 114 C 22 104, 26 122, 42 126 Z"
+                    : activeExpression === "celebrating" || activeExpression === "happy"
+                      ? "M 40 114 C 20 108, 24 126, 42 126 Z"
+                      : "M 40 114 C 24 116, 26 132, 42 128 Z"
             } 
             fill={`url(#${gradId})`} 
             stroke="rgba(255,255,255,0.4)"
             strokeWidth="1.2"
-            className="transition-all duration-300"
+            className="transition-all duration-700"
           />
-          {/* Tiny Chubby Right Arm / Paw (Tap Waving Gesture & State-Aware) */}
+          {/* Tiny Chubby Right Arm / Paw (Tap Waving + Breath Gesture) */}
           <path 
             d={
               isWaving 
                 ? "M 160 114 C 184 96, 178 120, 158 126 Z" 
-                : activeExpression === "celebrating" || activeExpression === "happy"
-                ? "M 160 114 C 180 108, 176 126, 158 126 Z"
-                : "M 160 114 C 176 116, 174 132, 158 128 Z"
+                : breathPhase === 'inhale' || breathPhase === 'hold'
+                  ? "M 160 112 C 184 96, 178 118, 158 124 Z"
+                  : breathPhase === 'exhale'
+                    ? "M 160 116 C 176 122, 172 138, 156 130 Z"
+                    : activeExpression === "celebrating" || activeExpression === "happy"
+                      ? "M 160 114 C 180 108, 176 126, 158 126 Z"
+                      : "M 160 114 C 176 116, 174 132, 158 128 Z"
             } 
             fill={`url(#${gradId})`} 
             stroke="rgba(255,255,255,0.4)"
             strokeWidth="1.2"
-            className="transition-all duration-300"
+            className="transition-all duration-700"
           />
 
           {/* Organic Mochi Body */}
@@ -214,7 +270,12 @@ const AwenSpiritComponent = ({
 
           {/* Eyes & Face Expressions */}
           <g className="transition-all duration-300" transform={`translate(${eyeOffset.x}, ${eyeOffset.y})`}>
-            {activeExpression === "sleeping" ? (
+            {breathPhase === 'hold' || breathPhase === 'exhale' ? (
+              <g stroke="#0f172a" strokeWidth="3" strokeLinecap="round" fill="none">
+                <path d="M 74 102 Q 82 95 90 102" />
+                <path d="M 110 102 Q 118 95 126 102" />
+              </g>
+            ) : activeExpression === "sleeping" ? (
               <g stroke="#0f172a" strokeWidth="3" strokeLinecap="round" fill="none">
                 <path d="M 74 100 Q 82 108 90 100" />
                 <path d="M 110 100 Q 118 108 126 100" />
@@ -255,17 +316,36 @@ const AwenSpiritComponent = ({
             )}
 
             {/* Cheeks */}
-            <circle cx="68" cy="110" r="5" fill="#f43f5e" opacity="0.3" />
-            <circle cx="132" cy="110" r="5" fill="#f43f5e" opacity="0.3" />
+            <circle cx="68" cy="110" r="5" fill="#f43f5e" opacity={breathPhase === 'inhale' ? 0.45 : 0.3} />
+            <circle cx="132" cy="110" r="5" fill="#f43f5e" opacity={breathPhase === 'inhale' ? 0.45 : 0.3} />
 
             {/* Mouth */}
-            {activeExpression === "happy" || activeExpression === "celebrating" ? (
+            {breathPhase === 'exhale' ? (
+              <ellipse cx="100" cy="114" rx="3.4" ry="4.4" fill="#0f172a" opacity="0.88" />
+            ) : breathPhase === 'inhale' ? (
+              <circle cx="100" cy="113" r="2.8" fill="#0f172a" opacity="0.85" />
+            ) : activeExpression === "happy" || activeExpression === "celebrating" ? (
               <path d="M 96 112 Q 100 117 104 112" stroke="#0f172a" strokeWidth="2.2" strokeLinecap="round" fill="none" />
             ) : activeExpression === "concerned" ? (
               <path d="M 96 115 Q 100 111 104 115" stroke="#0f172a" strokeWidth="2.2" strokeLinecap="round" fill="none" />
             ) : (
               <circle cx="100" cy="113" r="1.8" fill="#0f172a" />
             )}
+          </g>
+
+          {/* Gentle Vector Breath Ripples during Inhale / Exhale */}
+          {breathPhase === 'inhale' && (
+            <g stroke={theme.finColor} strokeWidth="2" strokeLinecap="round" fill="none" opacity="0.75">
+              <path d="M 22 92 Q 34 88 42 96" className="animate-pulse" />
+              <path d="M 178 92 Q 166 88 158 96" className="animate-pulse" />
+            </g>
+          )}
+          {breathPhase === 'exhale' && (
+            <g stroke={theme.finColor} strokeWidth="2" strokeLinecap="round" fill="none" opacity="0.75">
+              <path d="M 96 128 Q 90 138 82 142" className="animate-pulse" />
+              <path d="M 104 128 Q 112 138 120 142" className="animate-pulse" />
+            </g>
+          )}
           </g>
 
         </svg>

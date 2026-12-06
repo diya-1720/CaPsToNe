@@ -13,7 +13,9 @@ export const calculateStressIndicator = ({
   isMoving = false,
   baseline = null,
   checkin = null,
-  observationMode = false
+  observationMode = false,
+  contextOffsetBpm = 0,
+  contextReason = ''
 }) => {
   const hr = heartRate != null ? Number(heartRate) : null;
   if (hr === null || isNaN(hr) || hr <= 0) {
@@ -23,6 +25,7 @@ export const calculateStressIndicator = ({
       explanation: 'No active heart rate reading available. Connect your ESP32 or record telemetry to evaluate stress pattern.',
       contributingSignals: [],
       isExertionFiltered: false,
+      contextAdjustment: { offsetBpm: 0, reason: '', effectiveRestingHr: null },
       baselineComparison: null
     };
   }
@@ -31,35 +34,52 @@ export const calculateStressIndicator = ({
   const rtemp = baseline?.restingTemp != null ? Number(baseline.restingTemp) : 36.6;
   const hrStdDev = Math.max(3.5, baseline?.hrStdDev != null ? Number(baseline.hrStdDev) : 4.8);
 
+  // Derive Adaptive Context Corridor from recent check-in or explicit offset
+  let ctxOffset = Math.max(0, Number(contextOffsetBpm || 0));
+  let ctxReason = contextReason || '';
+  if (ctxOffset === 0 && checkin) {
+    const blob = `${checkin.mood || ''} ${checkin.activity_context || ''} ${checkin.notes || ''}`.toLowerCase();
+    const reasons = [];
+    if (/(poor sleep|sleep loss|insomnia|sleepless)/.test(blob)) reasons.push('Poor Sleep');
+    if (/(caffeine|coffee|espresso|chai|energy drink)/.test(blob)) reasons.push('Caffeine');
+    if (reasons.length >= 2) ctxOffset = 6.5;
+    else if (reasons.length === 1) ctxOffset = 5.0;
+    ctxReason = reasons.join(' + ');
+  }
+  const effectiveRhr = rhr + ctxOffset;
+
   const temp = (temperature != null && !isNaN(Number(temperature))) ? Number(temperature) : null;
   const accelMag = (accelMagnitude != null && !isNaN(Number(accelMagnitude))) ? Number(accelMagnitude) : 1.0;
-  const hrDelta = hr - rhr;
+  const hrDelta = hr - effectiveRhr;
   const zScore = hrDelta / hrStdDev;
 
   // 1. 3D IMU Motion & Physical Activity Gate
   const activeActivities = ['Walking', 'Climbing Stairs', 'Gym', 'Running', 'Active', 'Exercise'];
   const isActive = (accelMag > 1.20) || (accelMag < 0.80) || Boolean(isMoving) || activeActivities.includes(activity);
-  const isExertionExplained = isActive && (hrDelta > 0);
+  const isExertionExplained = isActive && ((hr - rhr) > 0);
 
   const contributingSignals = [];
+  if (ctxOffset > 0) {
+    contributingSignals.push(`Adaptive Context Corridor (+${ctxOffset.toFixed(1)} BPM tolerance for ${ctxReason || 'Check-in'}) preventing false alerts`);
+  }
   const baseScore = 16.0;
   let score = baseScore;
   let state = 'LOW';
   let explanation = 'Current readings sit comfortably inside your personal resting baseline.';
 
   if (isExertionExplained) {
-    contributingSignals.push(`Heart rate elevation (${hrDelta >= 0 ? '+' : ''}${hrDelta.toFixed(1)} BPM) explained by movement (${activity})`);
+    contributingSignals.push(`Heart rate elevation (${(hr - rhr) >= 0 ? '+' : ''}${(hr - rhr).toFixed(1)} BPM) explained by movement (${activity})`);
     contributingSignals.push(`3D IMU exertion gate active (${accelMag.toFixed(2)}g)`);
-    score = Math.min(34.0, baseScore + Math.max(0, hrDelta) * 0.10);
+    score = Math.min(34.0, baseScore + Math.max(0, hr - rhr) * 0.10);
     state = 'LOW';
     explanation = 'Elevated heart rate aligns cleanly with physical movement rather than resting strain.';
   } else {
     // Continuous, strictly monotonic Z-score resting curve (zero boundary jumps)
     if (zScore <= 0.0) {
-      contributingSignals.push(`Resting pulse within personal corridor (${rhr.toFixed(1)} ± ${hrStdDev.toFixed(1)} BPM)`);
+      contributingSignals.push(`Resting pulse within personal corridor (${effectiveRhr.toFixed(1)} ± ${hrStdDev.toFixed(1)} BPM)`);
       score += Math.max(-4.0, zScore * 2.5);
     } else if (zScore <= 1.2) {
-      contributingSignals.push(`Resting pulse within personal corridor (${rhr.toFixed(1)} ± ${hrStdDev.toFixed(1)} BPM)`);
+      contributingSignals.push(`Resting pulse within personal corridor (${effectiveRhr.toFixed(1)} ± ${hrStdDev.toFixed(1)} BPM)`);
       score += zScore * 14.0;
     } else if (zScore <= 2.4) {
       contributingSignals.push(`Mild resting elevation (+${hrDelta.toFixed(1)} BPM, +${zScore.toFixed(1)}σ) with low motion`);
@@ -127,8 +147,14 @@ export const calculateStressIndicator = ({
     explanation,
     contributingSignals,
     isExertionFiltered: isExertionExplained,
+    contextAdjustment: {
+      offsetBpm: Number(ctxOffset.toFixed(1)),
+      reason: ctxReason,
+      effectiveRestingHr: Number(effectiveRhr.toFixed(1))
+    },
     baselineComparison: {
       restingHr: Number(rhr.toFixed(1)),
+      effectiveRestingHr: Number(effectiveRhr.toFixed(1)),
       currentHr: Number(hr.toFixed(1)),
       hrDelta: Number(hrDelta.toFixed(1)),
       zScore: Number(zScore.toFixed(2)),

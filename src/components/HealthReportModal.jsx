@@ -127,9 +127,10 @@ export const HealthReportModal = ({ isOpen, onClose, currentUser, baselineData, 
             </button>
             <button
               onClick={onClose}
-              className="p-1.5 border-2 border-[var(--border-strong)] hover:bg-[var(--surface-secondary)] shadow-[2px_2px_0px_#111] transition-colors"
+              aria-label="Close wellness report modal"
+              className="p-1.5 border-2 border-[var(--border-strong)] text-[var(--text-primary)] hover:bg-[var(--surface-secondary)] shadow-[2px_2px_0px_#111] transition-colors"
             >
-              <X className="w-4 h-4" />
+              <X className="w-4 h-4 text-[var(--text-primary)]" />
             </button>
           </div>
         </div>

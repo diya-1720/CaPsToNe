@@ -89,7 +89,7 @@ export const YouScreen = ({
   const currentTierIdx = CONFIDENCE_TIERS.findIndex(t => t.name.toLowerCase() === confidenceState.toLowerCase());
 
   return (
-    <div className="w-full max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 pt-8 pb-24 lg:pb-12 space-y-6 animate-fadeIn">
+    <div className="w-full max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-10 space-y-6 animate-fadeIn">
       
       {/* ── 1. WHO YOU ARE (Profile Header with SQLite Data) ── */}
       <div className="neo-surface p-5 sm:p-7 border-2 border-[var(--border-strong)] bg-[var(--surface-primary)] shadow-[4px_4px_0px_#111] text-left">

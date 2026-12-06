@@ -72,6 +72,7 @@ export const LandingPage = ({
   const activeDemoState = DEMO_STATES[demoStateIndex];
 
   useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'instant' });
     const handleScroll = () => setScrollY(window.scrollY);
     window.addEventListener('scroll', handleScroll, { passive: true });
     return () => window.removeEventListener('scroll', handleScroll);
@@ -519,7 +520,7 @@ export const LandingPage = ({
               </span>
             </div>
             <span className="px-3 py-1 bg-[var(--accent-green-bg)] text-[var(--accent-green-dark)] border border-[var(--accent-green-dark)] font-bold text-[10px] uppercase tracking-wider">
-              Target IP: 172.17.106.254
+              Target IP: Auto LAN / 10.140.154.254
             </span>
           </div>
 

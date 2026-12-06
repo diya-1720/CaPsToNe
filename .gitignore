@@ -36,5 +36,6 @@ __pycache__/
 
 # SQLite Database
 *.db
+*.db.bak
 *.sqlite3
 

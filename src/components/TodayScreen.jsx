@@ -8,31 +8,33 @@ import {
   Clock, 
   CheckCircle2, 
   Sparkles, 
-  AlertCircle,
   Activity,
-  ChevronDown,
-  ChevronUp,
   Loader2,
   Gauge,
   Compass,
-  ArrowRight
+  ArrowRight,
+  Pill,
+  AlarmClock,
+  Plus
 } from 'lucide-react';
 import { apiService } from '../services/apiService';
 import { calculateStressIndicator } from '../services/stressEngine';
-import { formatISTTime } from '../utils/timeFormat';
+import { formatISTTime, formatISTDateTime, isTodayIST, parseUtcDate } from '../utils/timeFormat';
 
 export const TodayScreen = ({
   telemetry,
   latestReading,
   evaluation,
-  awenState,
   backendStress,
-  onSelectActivity,
   currentUser,
   baselineData,
   onOpenJourney,
-  onOpenInsights,
-  onOpenTalk
+  careSchedules = [],
+  careLogs = [],
+  onOpenCareModal,
+  onCareTaken,
+  onCareSnooze,
+  onCheckinSaved
 }) => {
   const isConnected = Boolean(telemetry?.isHardware);
   const restingHr = baselineData?.restingHr ? Number(baselineData.restingHr).toFixed(1) : '64.0';
@@ -88,8 +90,9 @@ export const TodayScreen = ({
       // Ingest real sensor readings from SQLite
       if (Array.isArray(readings)) {
         readings.forEach(r => {
-          const d = new Date(r.created_at);
-          const timeFormatted = formatISTTime(r.created_at_ist || r.created_at, false);
+          const d = parseUtcDate(r.created_at) || new Date(r.created_at);
+          const rawTs = r.created_at_ist || r.created_at;
+          const timeFormatted = isTodayIST(r.created_at) ? formatISTTime(rawTs, false) : formatISTDateTime(rawTs, false);
           const rawHr = r.heart_rate ?? r.bpm;
           const hr = rawHr ? `${Number(rawHr).toFixed(1)} BPM` : '-- BPM';
           const delta = rawHr ? rawHr - baseNum : 0;
@@ -122,10 +125,11 @@ export const TodayScreen = ({
       // Ingest real checkins from SQLite
       if (Array.isArray(checkins)) {
         checkins.forEach(c => {
-          const d = new Date(c.created_at);
+          const d = parseUtcDate(c.created_at) || new Date(c.created_at);
+          const checkinTimeStr = isTodayIST(c.created_at) ? formatISTTime(c.created_at, false) : formatISTDateTime(c.created_at, false);
           events.push({
             id: c.id,
-            time: formatISTTime(c.created_at, false),
+            time: checkinTimeStr,
             timestamp: d.getTime(),
             title: `Daily Check-in: Feeling ${c.mood}`,
             hr: 'Subjective',
@@ -133,6 +137,29 @@ export const TodayScreen = ({
             type: 'cognitive',
             status: 'Self Report',
             details: c.notes ? `"${c.notes}"` : `Subjective mood reported as '${c.mood}'. Context: ${c.activity_context || 'None'}.`
+          });
+        });
+      }
+
+      // Ingest Care & Medicine Routine Logs into Chronology
+      if (Array.isArray(careLogs)) {
+        careLogs.slice(0, 12).forEach(log => {
+          const d = parseUtcDate(log.created_at) || new Date(log.created_at);
+          const careTimeStr = isTodayIST(log.created_at)
+            ? formatISTTime(log.created_at, false)
+            : formatISTDateTime(log.created_at, false);
+          const isBreathingOutcome = log.status === 'breathing';
+          events.push({
+            id: `care_${log.id}`,
+            time: careTimeStr,
+            timestamp: isNaN(d.getTime()) ? Date.now() : d.getTime(),
+            isTodayEvent: isTodayIST(log.created_at),
+            title: isBreathingOutcome ? `Calm Recovery: ${log.title}` : `Care Routine: ${log.title} (${log.status})`,
+            hr: log.hr_at_action ? `${Number(log.hr_at_action).toFixed(0)} BPM` : 'Logged',
+            delta: log.scheduled_for ? `Sched ${log.scheduled_for}` : (isBreathingOutcome ? 'Breathing Reset' : 'Manual'),
+            type: isBreathingOutcome ? 'resting' : 'care',
+            status: isBreathingOutcome ? 'Recovery Outcome' : (log.status === 'taken' ? 'Taken' : 'Snoozed'),
+            details: log.note ? `${log.note}` : `Marked as '${log.status}' in personal care schedule.`
           });
         });
       }
@@ -207,7 +234,7 @@ export const TodayScreen = ({
 
   useEffect(() => {
     loadTodayData();
-  }, [isConnected, telemetry?.heartRate, restingHr]);
+  }, [isConnected, telemetry?.heartRate, restingHr, careLogs]);
 
   const FEELINGS = [
     { label: 'Great', emoji: '😊' },
@@ -221,6 +248,7 @@ export const TodayScreen = ({
     { label: 'Exercise', icon: '🏃' },
     { label: 'Work', icon: '💻' },
     { label: 'Poor Sleep', icon: '😴' },
+    { label: 'Caffeine', icon: '☕' },
     { label: 'Walking', icon: '🚶' },
     { label: 'Meditation', icon: '🧘' }
   ];
@@ -242,6 +270,7 @@ export const TodayScreen = ({
       setNotes('');
       setTimeout(() => setIsSaved(false), 3500);
       loadTodayData();
+      onCheckinSaved?.();
     } catch (e) {
       console.error(e);
     }
@@ -266,9 +295,10 @@ export const TodayScreen = ({
     source: 'SQLite Telemetry'
   } : null;
 
-  // Only include check-in context if logged within last 12 hours
-  const isRecentCheckin = latestCheckin?.created_at
-    ? ((Date.now() - new Date(latestCheckin.created_at).getTime()) / 3600000) <= 12
+  // Only include check-in context if logged within last 14 hours
+  const latestChkDate = parseUtcDate(latestCheckin?.created_at);
+  const isRecentCheckin = latestChkDate
+    ? ((Date.now() - latestChkDate.getTime()) / 3600000) <= 14
     : false;
   const activeCheckinObj = isRecentCheckin ? latestCheckin : null;
 
@@ -297,8 +327,14 @@ export const TodayScreen = ({
     contributingSignals: rawStressSource.contributing_signals || rawStressSource.contributingSignals || [],
     isExertionFiltered: rawStressSource.is_exertion_filtered ?? rawStressSource.isExertionFiltered ?? false,
     mlModel: rawStressSource.ml_model || null,
+    contextAdjustment: rawStressSource.context_adjustment ? {
+      offsetBpm: rawStressSource.context_adjustment.offset_bpm ?? 0,
+      reason: rawStressSource.context_adjustment.reason || '',
+      effectiveRestingHr: rawStressSource.context_adjustment.effective_resting_hr ?? null
+    } : (rawStressSource.contextAdjustment || clientStress.contextAdjustment || null),
     baselineComparison: {
       restingHr: rawStressSource.baseline_comparison?.resting_hr ?? rawStressSource.baselineComparison?.restingHr ?? clientStress.baselineComparison?.restingHr,
+      effectiveRestingHr: rawStressSource.baseline_comparison?.effective_resting_hr ?? rawStressSource.baselineComparison?.effectiveRestingHr ?? clientStress.baselineComparison?.effectiveRestingHr,
       currentHr: rawStressSource.baseline_comparison?.current_hr ?? rawStressSource.baselineComparison?.currentHr ?? clientStress.baselineComparison?.currentHr,
       hrDelta: rawStressSource.baseline_comparison?.hr_delta ?? rawStressSource.baselineComparison?.hrDelta ?? clientStress.baselineComparison?.hrDelta,
       restingTemp: rawStressSource.baseline_comparison?.resting_temp ?? rawStressSource.baselineComparison?.restingTemp ?? clientStress.baselineComparison?.restingTemp,
@@ -308,7 +344,7 @@ export const TodayScreen = ({
   } : clientStress;
 
   return (
-    <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-24 lg:pb-12 space-y-6 animate-fadeIn text-left">
+    <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-10 space-y-6 animate-fadeIn text-left">
       
       {/* ── 1. TOP HEADER BANNER ── */}
       <div className="neo-surface p-5 sm:p-7 bg-[var(--surface-primary)] border-2 border-[var(--border-strong)] shadow-[4px_4px_0px_#111] flex flex-wrap items-center justify-between gap-4">
@@ -526,13 +562,13 @@ export const TodayScreen = ({
           
           {/* Hourly Timeline Container */}
           <div className="neo-surface p-5 sm:p-6 bg-[var(--surface-primary)] border-2 border-[var(--border-strong)] shadow-[4px_4px_0px_#111] space-y-4">
-            <div className="flex items-center justify-between border-b-2 border-[var(--border-strong)] pb-3">
+            <div className="flex items-center justify-between border-b-2 border-[var(--border-strong)] pb-3 gap-2">
               <span className="font-heading text-xs font-bold uppercase tracking-wider text-[var(--text-primary)] flex items-center gap-2">
-                <Clock className="w-4 h-4 text-[var(--accent-green-dark)]" />
+                <Clock className="w-4 h-4 text-[var(--accent-green-dark)] shrink-0" />
                 <span>Chronological Event Stream (SQLite Real Data)</span>
               </span>
-              <span className="text-[10px] font-mono font-bold text-[var(--text-muted)] uppercase">
-                {timelineEvents.length} events today
+              <span className="text-[10px] font-mono font-bold text-[var(--text-muted)] uppercase shrink-0">
+                {timelineEvents.length} recent events
               </span>
             </div>
 
@@ -551,12 +587,13 @@ export const TodayScreen = ({
                 </p>
               </div>
             ) : (
-              /* Vertical Timeline Axis */
-              <div className="relative pl-6 space-y-5 before:absolute before:left-2 before:top-2 before:bottom-2 before:w-0.5 before:bg-[var(--border-strong)]">
+              /* Vertical Timeline Axis (Bounded scroll so columns stay balanced) */
+              <div className="relative pl-6 space-y-4 max-h-[560px] overflow-y-auto pr-1.5 before:absolute before:left-2 before:top-2 before:bottom-2 before:w-0.5 before:bg-[var(--border-strong)]">
                 {timelineEvents.map((evt) => {
                   const isExpanded = expandedEventId === evt.id;
                   const nodeColor = 
                     evt.type === 'resting' ? 'bg-[var(--accent-green)]' :
+                    evt.type === 'care' ? 'bg-teal-400' :
                     evt.type === 'exertion' ? 'bg-amber-400' :
                     evt.type === 'cognitive' ? 'bg-blue-400' :
                     evt.type === 'walking' ? 'bg-indigo-400' : 'bg-red-500';
@@ -696,6 +733,18 @@ export const TodayScreen = ({
                   "{stressData.explanation}"
                 </div>
 
+                {/* Adaptive Context Corridor Banner (Caffeine / Poor Sleep Tolerance) */}
+                {stressData.contextAdjustment?.offsetBpm > 0 && (
+                  <div className="p-2.5 border-2 border-[var(--border-strong)] bg-amber-50 text-amber-950 text-[11px] font-semibold flex items-center justify-between gap-2 shadow-[2px_2px_0px_#111]">
+                    <span>
+                      Adaptive Tolerance Active: <strong>+{stressData.contextAdjustment.offsetBpm} BPM</strong> ({stressData.contextAdjustment.reason})
+                    </span>
+                    <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 bg-white border border-amber-900 shrink-0">
+                      Target {stressData.contextAdjustment.effectiveRestingHr} BPM
+                    </span>
+                  </div>
+                )}
+
                 {/* Contributing Signals */}
                 <div className="space-y-2 pt-1">
                   <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)] block">
@@ -758,6 +807,101 @@ export const TodayScreen = ({
               </>
             )}
 
+          </div>
+
+          {/* ── TODAY'S CARE & MEDICINE ROUTINE CARD ── */}
+          <div className="neo-surface p-5 sm:p-6 bg-[var(--surface-primary)] border-2 border-[var(--border-strong)] shadow-[4px_4px_0px_#111] space-y-4">
+            <div className="flex items-center justify-between border-b-2 border-[var(--border-strong)] pb-3">
+              <span className="font-heading text-xs font-bold uppercase tracking-wider text-[var(--text-primary)] flex items-center gap-2">
+                <Pill className="w-4 h-4 text-[var(--accent-green-dark)]" />
+                <span>Today&apos;s Care Routine</span>
+              </span>
+              <button
+                type="button"
+                onClick={onOpenCareModal}
+                className="inline-flex items-center gap-1 text-[10px] font-bold uppercase px-2.5 py-1 border-2 border-[var(--border-strong)] bg-[var(--accent-green-bg)] hover:bg-[var(--accent-green)] text-[#111] shadow-[2px_2px_0px_#111] transition-colors"
+              >
+                <Plus className="w-3 h-3" />
+                <span>Manage</span>
+              </button>
+            </div>
+
+            {careSchedules.filter(s => s.enabled).length === 0 ? (
+              <div className="p-3.5 bg-[var(--surface-secondary)] border border-dashed border-[var(--border-strong)] flex items-center justify-between gap-3">
+                <p className="text-xs font-medium text-[var(--text-secondary)]">
+                  No daily routines active. Add medicine or hydration times for ESP32 &amp; voice alerts.
+                </p>
+                <button
+                  type="button"
+                  onClick={onOpenCareModal}
+                  className="px-2.5 py-1.5 text-[10px] font-bold uppercase border-2 border-[var(--border-strong)] bg-[var(--surface-primary)] shrink-0"
+                >
+                  Add
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {careSchedules.filter(s => s.enabled).slice(0, 4).map((item) => {
+                  const isTakenToday = careLogs.some((lg) =>
+                    lg.status === 'taken' &&
+                    (lg.schedule_id === item.id || lg.title === item.title) &&
+                    isTodayIST(lg.created_at)
+                  );
+                  return (
+                    <div
+                      key={item.id}
+                      className="p-3 border-2 border-[var(--border-strong)] bg-[var(--surface-secondary)] flex flex-col gap-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="px-1.5 py-0.5 text-[10px] font-mono font-bold bg-[#111] text-white shrink-0">
+                              {item.schedule_time}
+                            </span>
+                            <span className="font-heading text-sm font-bold text-[var(--text-primary)] truncate">
+                              {item.title}
+                            </span>
+                            {item.priority === 'high' && (
+                              <span className="px-1.5 py-0.5 text-[9px] font-mono font-bold uppercase bg-amber-100 text-amber-900 border border-amber-800 shrink-0">
+                                High
+                              </span>
+                            )}
+                          </div>
+                          {item.dose_note && (
+                            <p className="text-[11px] font-medium text-[var(--text-secondary)] mt-0.5 truncate">
+                              {item.dose_note}
+                            </p>
+                          )}
+                        </div>
+                        {isTakenToday ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase bg-[var(--accent-green)] text-[#111] border border-[#111] shrink-0">
+                            <CheckCircle2 className="w-3 h-3" /> Taken
+                          </span>
+                        ) : (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => onCareTaken && onCareTaken(item)}
+                              className="px-2 py-1 text-[10px] font-bold uppercase bg-[var(--accent-green)] hover:bg-[#26d466] text-[#111] border border-[#111]"
+                            >
+                              Taken
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onCareSnooze && onCareSnooze(item)}
+                              className="p-1 bg-[var(--surface-primary)] border border-[#111] hover:bg-white"
+                              title="Snooze 10 minutes"
+                            >
+                              <AlarmClock className="w-3.5 h-3.5 text-[#111]" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* ── Daily Subjective Check-in ── */}
@@ -830,10 +974,12 @@ export const TodayScreen = ({
 
             {/* Subjective Notes */}
             <div className="space-y-1 pt-1">
-              <label className="text-[10px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)] block">
+              <label htmlFor="today-personal-notes" className="text-[10px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)] block">
                 Personal Notes
               </label>
               <textarea
+                id="today-personal-notes"
+                name="personalNotes"
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 placeholder="Notice anything about your energy or heart rate today?"

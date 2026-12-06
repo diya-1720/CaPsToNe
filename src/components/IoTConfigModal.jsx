@@ -3,7 +3,7 @@ import { X, Cpu, Radio, RefreshCw, CheckCircle, AlertCircle, Terminal, Play, Usb
 
 export const IoTConfigModal = ({ isOpen, onClose, telemetryStream, telemetry }) => {
   const [baudRate, setBaudRate] = useState("115200");
-  const [esp32UrlInput, setEsp32UrlInput] = useState(telemetryStream?.esp32BaseUrl || "http://172.17.106.254");
+  const [esp32UrlInput, setEsp32UrlInput] = useState(telemetryStream?.esp32BaseUrl || "http://10.140.154.254");
   const [urlSavedFeedback, setUrlSavedFeedback] = useState(false);
   const [errorMsg, setErrorMsg] = useState(null);
   const [connecting, setConnecting] = useState(false);
@@ -162,10 +162,12 @@ export const IoTConfigModal = ({ isOpen, onClose, telemetryStream, telemetry }) 
 
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
             <div className="flex items-center gap-2">
-              <label className="text-[10px] font-mono font-bold uppercase text-[var(--text-secondary)] whitespace-nowrap">
+              <label htmlFor="iot-baud-rate" className="text-[10px] font-mono font-bold uppercase text-[var(--text-secondary)] whitespace-nowrap">
                 Baud Rate:
               </label>
               <select
+                id="iot-baud-rate"
+                name="baudRate"
                 value={baudRate}
                 onChange={(e) => setBaudRate(e.target.value)}
                 className="px-2.5 py-2 border-2 border-[var(--border-strong)] bg-[var(--surface-secondary)] text-xs font-mono font-bold text-[var(--text-primary)] focus:outline-none shadow-[2px_2px_0px_#111]"
@@ -200,16 +202,18 @@ export const IoTConfigModal = ({ isOpen, onClose, telemetryStream, telemetry }) 
         <div className="p-3.5 border-2 border-[var(--border-strong)] bg-[var(--surface-secondary)] shadow-[2px_2px_0px_#111] space-y-2">
           <div className="flex items-center gap-2">
             <Wifi className="w-4 h-4 text-[var(--text-secondary)]" />
-            <label className="text-[10px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)] block">
+            <label htmlFor="iot-esp32-url" className="text-[10px] font-mono font-bold uppercase tracking-wider text-[var(--text-secondary)] block">
               Method 2: ESP32 Wi-Fi Telemetry Endpoint (REST IP):
             </label>
           </div>
           <form onSubmit={handleSaveEsp32Url} className="flex flex-col sm:flex-row gap-2">
             <input
+              id="iot-esp32-url"
+              name="esp32Url"
               type="text"
               value={esp32UrlInput}
               onChange={(e) => setEsp32UrlInput(e.target.value)}
-              placeholder="http://172.17.106.254"
+              placeholder="http://10.140.154.254"
               className="flex-1 px-3 py-2 border-2 border-[var(--border-strong)] bg-[var(--surface-primary)] text-xs font-mono text-[var(--text-primary)] focus:outline-none shadow-[2px_2px_0px_#111]"
             />
             <button
